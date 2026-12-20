@@ -27,15 +27,21 @@
     } \
 } while (0)
 
-// --- IEEE 802.3 CRC32 for .glm checkpoint verification ---
-static uint32_t crc32_bytes(const uint8_t* data, size_t len, uint32_t seed = 0xFFFFFFFFu) {
-    uint32_t crc = seed;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= static_cast<uint32_t>(data[i]);
-        for (int b = 0; b < 8; ++b) {
-            uint32_t mask = -(crc & 1u);
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+// --- Fast 256-entry table IEEE 802.3 CRC32 for .glm checkpoint verification ---
+static uint32_t crc32_bytes(const uint8_t* data, size_t len) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
         }
+        init = true;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
     return ~crc;
 }
@@ -275,8 +281,9 @@ __global__ void u_halt_gate_stats_kernel(
 int main(int argc, char** argv) {
     int steps = 200;
     float lr = 0.008f;
+    std::string preset = "50m";
     std::string data_path = "C:\\Galaxy-LM\\data\\shakespeare.txt";
-    std::string save_path = "C:\\Galaxy-LM\\galaxy_unified.glm";
+    std::string save_path = "C:\\Galaxy-LM\\galaxy_50m.glm";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -296,6 +303,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             lr = v;
+        } else if (a == "--preset" && i + 1 < argc) {
+            preset = argv[++i];
         } else if (a == "--data" && i + 1 < argc) data_path = argv[++i];
         else if (a == "--save" && i + 1 < argc) save_path = argv[++i];
         else {
@@ -303,6 +312,23 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+
+    int D = 1024, n_heads = 16, d_head = 64, n_layers = 12, K_loop = 3, V = 256, chunk_size = 128;
+    if (preset == "small") {
+        D = 256; n_heads = 4; n_layers = 4;
+    } else if (preset == "50m") {
+        D = 1024; n_heads = 16; n_layers = 12; // 50.86M unique / 151.52M eff (K=3)
+    } else if (preset == "100m") {
+        D = 1024; n_heads = 16; n_layers = 24; // 101.19M unique / 302.52M eff (K=3)
+    } else if (preset == "300m") {
+        D = 1536; n_heads = 24; n_layers = 32; // 302.78M unique / 906.76M eff (K=3)
+    } else {
+        std::printf("[FAIL] Unknown preset '%s' (expected small|50m|100m|300m)\n", preset.c_str());
+        return 1;
+    }
+    const int k_blocks_d = (D + 63) / 64;
+    const float gopt_eps = 1e-4f;
+    const float inv_ln2 = 1.44269504089f;
 
     std::printf("=== Galaxy-LM Unified Trainer (Sym INT8 + Tiled __dp4a + ReLU^2 + K=3 + G-Opt v1 + .glm) ===\n");
     cudaDeviceProp prop;
@@ -324,6 +350,8 @@ int main(int argc, char** argv) {
     const size_t split = static_cast<size_t>(data.size() * 0.9);
     std::vector<uint8_t> train_data(data.begin(), data.begin() + split);
     std::vector<uint8_t> val_data(data.begin() + split, data.end());
+    data.clear();
+    data.shrink_to_fit(); // Release duplicate dataset RAM immediately
     if (train_data.size() <= static_cast<size_t>(M) || val_data.size() <= static_cast<size_t>(M)) {
         std::printf("[FAIL] Train/val split too small for M=%d (train=%zu, val=%zu)\n",
                     M, train_data.size(), val_data.size());
@@ -332,21 +360,20 @@ int main(int argc, char** argv) {
     std::printf("Dataset: %s (%zu train / %zu held-out val bytes)\n",
                 data_path.c_str(), train_data.size(), val_data.size());
 
-    const int D = 256, n_heads = 4, d_head = 64, n_layers = 4, K_loop = 3, V = 256, chunk_size = 128;
-    const int k_blocks_d = (D + 63) / 64;
-    const float gopt_eps = 1e-4f;
-    const float inv_ln2 = 1.44269504089f;
-
     const size_t n_w_attn = static_cast<size_t>(D) * D;
     const size_t n_w_head = static_cast<size_t>(V) * D;
     const size_t unique_params = static_cast<size_t>(V) * D + static_cast<size_t>(K_loop) * D +
+                                 static_cast<size_t>(D) + // w_halt
                                  static_cast<size_t>(n_layers) * 4 * n_w_attn + n_w_head;
     const size_t eff_params = unique_params + static_cast<size_t>(n_layers) * (K_loop - 1) * 4 * n_w_attn;
-    std::printf("Model: unique=%.2fM | K_loop=%d -> %.2fM eff | M=%d | chunk=%d | steps=%d | lr=%.4f\n",
-                unique_params / 1e6, K_loop, eff_params / 1e6, M, chunk_size, steps, lr);
+    // Scale LR & init std inversely with D so unit-RMS hidden states don't overshoot softmax at D=1024/1536!
+    const float init_std = 1.0f / std::sqrt(static_cast<float>(D));
+    const float eff_lr = lr * (256.0f / static_cast<float>(D));
+    std::printf("Preset: %s | unique=%.2fM | K_loop=%d (%d eff. layers) -> %.2fM eff | D=%d | init=%.4f | eff_lr=%.5f | steps=%d\n",
+                preset.c_str(), unique_params / 1e6, K_loop, n_layers * K_loop, eff_params / 1e6, D, init_std, eff_lr, steps);
 
     std::mt19937 rng(4242);
-    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::normal_distribution<float> nd(0.0f, init_std);
 
     auto alloc_qint8 = [&](int rows, int cols, int8_t** d_q, half** d_s) -> cudaError_t {
         size_t n = static_cast<size_t>(rows) * cols;
@@ -508,10 +535,10 @@ int main(int argc, char** argv) {
             cudaMemcpyAsync(d_loss_hist + (step_id - 1), d_loss, 4, cudaMemcpyDeviceToDevice);
             galaxy_cuda::launch_gopt_v1_step(
                 d_Whead_q, d_Whead_s, d_m_head, d_ms_head, d_rr_head, d_cr_head,
-                d_grad_head, d_scratch_v, V, D, lr, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x1337C0DEu, static_cast<uint32_t>(step_id));
+                d_grad_head, d_scratch_v, V, D, eff_lr, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x1337C0DEu, static_cast<uint32_t>(step_id));
             galaxy_cuda::launch_gopt_v1_step(
                 d_Wo[n_layers - 1], d_So[n_layers - 1], d_m_wo, d_ms_wo, d_rr_wo, d_cr_wo,
-                d_grad_wo, d_scratch_v, D, D, lr * 0.1f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0xBEEFCAFEu, static_cast<uint32_t>(step_id));
+                d_grad_wo, d_scratch_v, D, D, eff_lr * 0.1f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0xBEEFCAFEu, static_cast<uint32_t>(step_id));
         }
     };
 
@@ -570,8 +597,11 @@ int main(int argc, char** argv) {
     double early_pct = 100.0 * static_cast<double>(h_early) / (static_cast<double>(val_chunks) * M);
     double tps = (total_ms > 0.0f) ? (static_cast<double>(steps) * M * 1000.0 / total_ms) : 0.0;
 
-    // Save versioned .glm checkpoint with IEEE CRC32
+    // Save versioned .glm checkpoint with fast table CRC32 (pre-reserved payload eliminates 2-3x realloc)
+    const size_t est_payload = (static_cast<size_t>(V) * D + static_cast<size_t>(K_loop) * D + D) * 4 +
+                               (static_cast<size_t>(n_layers) * 4 * n_w_attn + n_w_head) * 2;
     std::vector<uint8_t> payload;
+    payload.reserve(est_payload);
     auto push_bytes = [&](const void* ptr, size_t bytes) {
         const uint8_t* p = static_cast<const uint8_t*>(ptr);
         payload.insert(payload.end(), p, p + bytes);

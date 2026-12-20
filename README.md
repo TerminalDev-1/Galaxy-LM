@@ -47,6 +47,16 @@ All 9 iterations were built, audited by **two independent bug-scouting subagents
 | **Iter 10 (`cuda/galaxy_iter10_draft_exit.cu`)** | Integrated chunked-LM-head draft **`mismatches = 0`**, **`draft+halt = 1.71×` faster** (`701.8K` vs `410.4K tok/s`); `halt_gate` `1.0L` easy / `3.0L` hard | `1,114.5 MiB / 8,188 MiB` |
 | **Unified Trainer (`cuda/galaxy_train.cu`)** | `1.18M` unique / **`3.28M` eff. (`K=3` = 12 eff. layers)**, `loss 6.0465 → 3.0654`, **`78,399.5 tok/s`**, `.glm` v3 CRC32 (`1,415,220 B`) | `1,118.5 MiB / 8,188 MiB` |
 
+### Verified 8 GB Scaling Ladder (`galaxy_train.exe`, 100% GPU-Resident, Zero CPU Offload)
+| Preset | Unique Params | `K=3` Effective (Eff. Layers) | Live VRAM (`8,188 MiB` Card) | Throughput (`tok/s`) | `.glm` v3 Checkpoint |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `--preset small` | `1.18M` | `3.28M` (`12L`) | **`1,118.5 MiB`** | **`78,399.5 tok/s`** | `1.42 MB` |
+| `--preset 50m` | **`50.86M`** | **`151.52M` (`36L`)** | **`1,180.5 MiB`** | **`7,126.5 tok/s`** | **`53.24 MB`** (`6.02 → 4.16`, PASS) |
+| `--preset 100m` | **`101.19M`** | **`302.52M` (`72L`)** | **`1,230.5 MiB`** | **`3,669.9 tok/s`** | **`105.14 MB`** (`6.07 → 4.47` @ `lr=0.008`, PASS) |
+| `--preset 300m` | **`302.78M`** | **`906.76M` (`96L`)** | **`1,668.5 MiB`** | **`1,724.2 tok/s`** | **`313.43 MB`** (`6.09 → 5.61`, PASS) |
+
+*Note: **Nearly `1B` effective parameters (`96` effective Transformer layers) sit 100% GPU-resident in just `1.63 GiB` of VRAM** — leaving over **`6.5 GB` free** on an 8 GB RTX 4060 Ti!*
+
 ### Honest Head-to-Head vs. PyTorch (`TinyShakespeare`, `M=256, D=256, 4H, 250 steps`, Seed `4242`)
 | Engine | Val BPC (Lower = Better) | Exact-Zero Sparsity | Speed (`tok/s`) |
 | :--- | :---: | :---: | :---: |

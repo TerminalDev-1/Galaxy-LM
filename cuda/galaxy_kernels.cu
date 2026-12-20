@@ -667,7 +667,8 @@ void launch_relu2_attn_local_causal(
     float* d_out_Y, int M, int d_head, float eps, cudaStream_t stream) {
     if (!d_Q || !d_K || !d_V || !d_out_Y || M <= 0 || d_head <= 0) return;
     const size_t smem_bytes = static_cast<size_t>(M) * sizeof(float);
-    if (smem_bytes > kMaxDefaultSmemBytes) return; // Guard default 48 KiB dynamic smem limit
+    // Account for static __shared__ float s_red[256] (1024 B) in 48 KiB limit!
+    if (smem_bytes + 256u * sizeof(float) > kMaxDefaultSmemBytes) return;
     const int threads = 128; // Power-of-two <= 256
     relu2_attn_local_causal_kernel<<<M, threads, smem_bytes, stream>>>(d_Q, d_K, d_V, d_out_Y, M, d_head, eps);
 }
