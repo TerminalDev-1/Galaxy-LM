@@ -45,6 +45,7 @@ All 9 iterations were built, audited by **two independent bug-scouting subagents
 | **Iter 8 (`cuda/galaxy_iter8_grid.cu`)** | Dead-grid rescue **`1/64 → 62/64` active** (`bias[0] = -0.1272`); sparse **`757,346 tok/s`** vs dense `82,043` (**`9.23×` faster**) | `1,122.5 MiB / 8,188 MiB` |
 | **Iter 9 (`cuda/galaxy_iter9_ckpt.cu`)** | `.glm` save/load **bit-for-bit match (`max_logit_diff = 0.000000`)**, 1-byte corruption rejected, **`598.38 tok/s`** decode | `1,114.5 MiB / 8,188 MiB` |
 | **Iter 10 (`cuda/galaxy_iter10_draft_exit.cu`)** | Integrated chunked-LM-head draft **`mismatches = 0`**, **`draft+halt = 1.71×` faster** (`701.8K` vs `410.4K tok/s`); `halt_gate` `1.0L` easy / `3.0L` hard | `1,114.5 MiB / 8,188 MiB` |
+| **Unified Trainer (`cuda/galaxy_train.cu`)** | `1.18M` unique / **`3.28M` eff. (`K=3` = 12 eff. layers)**, `loss 6.0465 → 3.0654`, **`78,399.5 tok/s`**, `.glm` v3 CRC32 (`1,415,220 B`) | `1,118.5 MiB / 8,188 MiB` |
 
 ### Honest Head-to-Head vs. PyTorch (`TinyShakespeare`, `M=256, D=256, 4H, 250 steps`, Seed `4242`)
 | Engine | Val BPC (Lower = Better) | Exact-Zero Sparsity | Speed (`tok/s`) |
