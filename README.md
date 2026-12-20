@@ -1,0 +1,81 @@
+# Galaxy-LM
+
+A clean-slate **C/C++ + native CUDA** language-model engine built to pack maximum parameters, reasoning depth, and real training throughput (`tok/s`) strictly inside an **8 GB RTX 4060 Ti** (`≤ 7.0 GiB` usable, **100% GPU-resident, zero CPU/PCIe offloading**).
+
+> **Goodbye, old chapters — this is where my AI research lives from now on.**
+>
+> Both prior projects are permanently shut down and archived on GitHub as read-only history:
+> - **Cosmic** (archived): [`TerminalDev-1/Cosmic`](https://github.com/TerminalDev-1/Cosmic)
+> - **Universe-LM** (archived): [`TerminalDev-1/universe-LM`](https://github.com/TerminalDev-1/universe-LM)
+>
+> Thanks to everything learned from those experiments (and from ditching bloated stacks). Going forward, **all of my AI architecture and systems work is focused right here in `Galaxy-LM`.**
+
+Copyright (c) 2026 **Talmeez Ahmad**.
+
+---
+
+## Core Architecture (Plain English)
+
+1. **`M × M` Local + Global Squared Attention (`ReLU(s)²`, `M = 256`):**
+   - Replaces growing `M × N` full-sequence cross-checking with fixed-size square `256 × 256` grids so KV cache stays locked at **`48 MB`** even at 32K–128K context.
+   - **Local `M × M`:** exact causal window for razor-sharp near recall.
+   - **Global `M × M` Salience Whiteboard:** only the loudest/most important tokens (`keep_score`) write into the 256 global slots, replacing only the stalest/lowest-importance slots so rare early facts don't blur away.
+   - **Squared Loudness (`ReLU(s)²`):** mutes negative/unrelated tokens straight to **exact zero (`0.0`)** and amplifies strong matches without `exp()`.
+2. **All-Layer Looping (`K = 3`):** Runs the entire layer stack 3 times for `3×` effective reasoning depth at `1×` weight VRAM, protected by a **2-slot read-only `Pass 0` cache**, per-layer checkpointing, and loop-index embeddings.
+3. **Symmetric `INT8` `block-64` Weights (`~1.031 B/param`):** Whole numbers in `[-127, +127]` centered at **exact `0`** with one FP16 scale per 64 weights (**no zero-point offset**). Halves bandwidth vs. `BF16` and feeds Ada `INT8` instructions directly.
+4. **Custom Optimizer — `G-Opt v1` (`~0.56 B/param`):** `14×` smaller than FP32 AdamW—packed **symmetric `INT4` momentum (`-7..+7`)**, **FP32 factored row/col variance** (prevents FP16 underflow/overflow), loop-safe spike clamp, cautious sign-agree gate, and **stochastic rounding** directly onto `INT8` weights (**zero FP32 master copy, zero global gradient buffer**).
+5. **`8 × 8` Sparse Grid Weights (`128 × 128` tiles, `max K = 4`):** Tiny row + column selector picks up to 4 uniform Tensor-Core-aligned blocks per token, protected by **zero-mean aux-loss-free bias balancing** to prevent dead-grid collapse.
+6. **Versioned `.glm` Binary Checkpoints:** Magic `"GLXM"`, format version, locked config header, and IEEE CRC32 corruption detection.
+
+Full design spec: **[`ARCHITECTURE.md`](ARCHITECTURE.md)** · Living engineering log: **[`AGENTS.md`](AGENTS.md)**
+
+---
+
+## Verified Benchmarks (`RTX 4060 Ti 8 GB`, `SM 8.9`, Zero Compiler Warnings)
+
+All 9 iterations were built, audited by **two independent bug-scouting subagents**, hardened, and verified on real hardware:
+
+| Iteration / Suite | Key Verified Result | VRAM / Notes |
+| :--- | :--- | :--- |
+| **CPU Oracle (`src/test_sanity.cpp`)** | **9/9 PASS** (`junk_mass ReLU² = 0.0000` vs `softmax = 0.0199`, `past_diff = 0.00e+00`) | `g++ -O2 -Wall -Wextra` |
+| **GPU Core (`cuda/test_gpu_qa.cu`)** | **7/7 PASS** (`Tiled __dp4a GEMM`: **`10,726.0 GOP/s`, `37.46×` faster** than naive; `max_diff = 0.00e+00`) | `G-Opt v1` FP32-var: `wq=0 ws=0 mp=0 ms=0 rr=0 cr=0` |
+| **Smoke Loop (`cuda/galaxy_train_smoke.cu`)** | **`loss 4.4654 → 0.0003`**, **`34,143.8 tok/s`** (`6.29M` unique / `14.68M` eff., `K=3`) | `1,134.5 MiB / 8,188 MiB` |
+| **Iter 6 (`cuda/galaxy_ablation_relu2.cu`)** | TinyShakespeare 90/10: **`ReLU(s)²` `4.1880 BPC` / `48.0%` sparsity / `178,712 tok/s` (`+25.9%` faster!)** | vs `Softmax` `4.1538 BPC` / `0.0%` / `141,999 tok/s` |
+| **Iter 7 (`cuda/galaxy_iter7_trainer.cu`)** | 4K Needle Recall **`100.00%` (`256/256`, `min_cos = 1.000000`)**; `K=3` BPTT **`58,210.1 tok/s`**, `loss 5.54 → 3.39` | `1,130.5 MiB / 8,188 MiB` |
+| **Iter 8 (`cuda/galaxy_iter8_grid.cu`)** | Dead-grid rescue **`1/64 → 62/64` active** (`bias[0] = -0.1272`); sparse **`757,346 tok/s`** vs dense `82,043` (**`9.23×` faster**) | `1,122.5 MiB / 8,188 MiB` |
+| **Iter 9 (`cuda/galaxy_iter9_ckpt.cu`)** | `.glm` save/load **bit-for-bit match (`max_logit_diff = 0.000000`)**, 1-byte corruption rejected, **`598.38 tok/s`** decode | `1,114.5 MiB / 8,188 MiB` |
+
+---
+
+## Building & Running
+
+### Local CPU QA (`g++`)
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra -Iinclude src/galaxy_cpu.cpp src/test_sanity.cpp -o galaxy_test_cpu
+./galaxy_test_cpu
+```
+
+### GPU QA & Standalone Suites (Windows + CUDA 12.6 + MSVC Build Tools)
+```bat
+build_gpu_qa.bat
+build_train_smoke.bat
+build_ablation_relu2.bat
+build_iters_789.bat
+```
+
+*(Iterations 6–7 expect TinyShakespeare at `C:\Galaxy-LM\data\shakespeare.txt`.)*
+
+---
+
+## Repo Layout
+- `include/galaxy_config.h`, `include/galaxy_cpu.h` — Locked defaults, VRAM estimator, and C++17 oracle headers
+- `src/galaxy_cpu.cpp`, `src/test_sanity.cpp` — Reference CPU math and 9-test strict QA suite
+- `cuda/galaxy_kernels.cuh`, `cuda/galaxy_kernels.cu` — Symmetric `INT8` block-64, tiled `__dp4a` GEMM (`10.73 TOP/s`), `ReLU(s)²` Local/Global, `G-Opt v1`, and `8×8` Grid router
+- `cuda/test_gpu_qa.cu` — 7-test GPU-vs-CPU parity & benchmark suite
+- `cuda/galaxy_train_smoke.cu` — End-to-end `K=3` smoke training loop
+- `cuda/galaxy_ablation_relu2.cu` — Apples-to-apples TinyShakespeare `ReLU(s)²` vs. `Softmax` ablation
+- `cuda/galaxy_iter7_trainer.cu` — Full `K=3` BPTT + `Global M=256` Salience Whiteboard + 4K Needle Recall
+- `cuda/galaxy_iter8_grid.cu` — `8×8` Sparse Grid Weights + zero-mean bias balancing
+- `cuda/galaxy_iter9_ckpt.cu` — `.glm` binary checkpoint save/load + CRC32 + greedy/top-p generation
+- `ARCHITECTURE.md` — Full plain-English design spec & verified benchmarks
+- `AGENTS.md` — Living project guide & QA log
