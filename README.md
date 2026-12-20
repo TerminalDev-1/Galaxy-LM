@@ -10,7 +10,7 @@ A clean-slate **C/C++ + native CUDA** language-model engine built to pack maximu
 >
 > Thanks to everything learned from those experiments (and from ditching bloated stacks). Going forward, **all of my AI architecture and systems work is focused right here in `Galaxy-LM`.**
 
-Copyright (c) 2026 **Talmeez Ahmad** — Licensed under **[`MIT + No Claude (MITNC-1.0)`](LICENSE)** with explicit UK (**CDPA 1988**) & EU (**DSM Directive Art. 4(3)**) text-and-data-mining rights reservation (**Anthropic / Claude is strictly prohibited from accessing, crawling, training on, evaluating on, or distilling from this repo**).
+Copyright (c) 2026 **Talmeez Ahmad** — Licensed under **[`Apache 2.0 + No Claude (ApacheNC-1.0)`](LICENSE)** with explicit UK (**CDPA 1988**) & EU (**DSM Directive Art. 4(3)**) text-and-data-mining rights reservation (**Anthropic / Claude is strictly prohibited from accessing, crawling, training on, evaluating on, or distilling from this repo**).
 
 ---
 

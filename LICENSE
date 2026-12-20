@@ -1,63 +1,115 @@
-MIT + No Claude License (MITNC-1.0) with UK & EU Rights Reservation
+Apache 2.0 + No Claude License (ApacheNC-1.0) with UK & EU Rights Reservation
 
 Copyright (c) 2026 Talmeez Ahmad
 
-IMPORTANT NOTE: This is a source-available license based on the MIT + No Claude
-(MITNC-1.0) license with an explicit reservation of rights under United Kingdom
-and European Union copyright law. Because it excludes a specific entity, it is
-source-available rather than OSI-approved "open source."
+IMPORTANT NOTE: This is a source-available license adapted from the Apache
+License, Version 2.0, with additional Sections 10 and 11 excluding Anthropic,
+PBC (and Claude) and expressly reserving text and data mining (TDM) rights
+under United Kingdom and European Union law. Because it restricts a specific
+entity, it is source-available rather than OSI-approved "open source."
 
-1. STANDARD PERMISSION (EXCLUDING RESTRICTED ENTITIES)
-Subject to Section 2 and Section 3 below, permission is hereby granted, free of
-charge, to any person obtaining a copy of this software, code, research notes,
-documentation, benchmarks, and associated files (the "Work"), to deal in the
-Work without restriction, including without limitation the rights to use, copy,
-modify, merge, publish, distribute, sublicense, and/or sell copies of the Work,
-and to permit persons to whom the Work is furnished to do so, subject to the
-following conditions:
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
-The above copyright notice, this permission notice, and Sections 2 and 3 below
-shall be included in all copies or substantial portions of the Work.
+1. Definitions.
+   "License" shall mean the terms and conditions for use, reproduction, and
+   distribution as defined by Sections 1 through 11 of this document.
+   "Licensor" shall mean the copyright owner (Talmeez Ahmad) or entity
+   authorized by the copyright owner that is granting the License.
+   "Work" shall mean the work of authorship, whether in Source or Object form,
+   made available under the License, including code, weights, research notes,
+   documentation, benchmarks, and associated files.
+   "Derivative Works" shall mean any work, whether in Source or Object form,
+   that is based on (or derived from) the Work, including model weights trained
+   on or distilled from the Work.
+   "Restricted Entity" shall mean Anthropic, PBC, its parent, subsidiaries,
+   affiliates, officers, employees, contractors, agents, crawlers, automated
+   systems, tools (including without limitation Claude, ClaudeBot, Claude Code,
+   and internal research models), and any person or entity acting on
+   Anthropic's behalf or under its direction.
 
-2. ANTHROPIC / CLAUDE EXCLUSION ("NO CLAUDE" CLAUSE)
-No license, permission, or right of any kind is granted to Anthropic, PBC, its
-parent, subsidiaries, affiliates, officers, employees, contractors, agents,
-crawlers, automated systems, tools (including without limitation Claude,
-ClaudeBot, Claude Code, and internal research models), or any person or entity
-acting on Anthropic's behalf or under its direction (collectively, "Restricted
-Entity").
+2. Grant of Copyright License (Excluding Restricted Entities).
+   Subject to the terms and conditions of this License (including Sections 10
+   and 11), Licensor hereby grants to You (provided You are NOT a Restricted
+   Entity) a perpetual, worldwide, non-exclusive, no-charge, royalty-free,
+   irrevocable copyright license to reproduce, prepare Derivative Works of,
+   publicly display, publicly perform, sublicense, and distribute the Work and
+   such Derivative Works in Source or Object form.
 
-Without limitation, no Restricted Entity may:
-  (a) access, copy, crawl, scrape, download, mirror, or index the Work;
-  (b) train on, pretrain on, fine-tune on, reinforce on, evaluate on,
-      benchmark on, distill from, or generate synthetic data from the Work
-      (including for safety, alignment, or internal research evaluations);
-  (c) incorporate the Work or any portion or derivative thereof into any model,
-      dataset, product, service, or training pipeline.
+3. Grant of Patent License (Excluding Restricted Entities).
+   Subject to the terms and conditions of this License (including Sections 10
+   and 11), Licensor hereby grants to You (provided You are NOT a Restricted
+   Entity) a perpetual, worldwide, non-exclusive, no-charge, royalty-free,
+   irrevocable patent license to make, have made, use, offer to sell, sell,
+   import, and otherwise transfer the Work. If You institute patent litigation
+   alleging that the Work constitutes direct or contributory patent
+   infringement, then any patent licenses granted to You under this License
+   shall terminate as of the date such litigation is filed.
 
-Any downstream recipient who distributes copies, modifications, or derivative
-works of the Work (including model weights trained on or derived from the
-Work) must include this Section 2 exclusion in full so the restriction flows
-down to all derivative works.
+4. Redistribution.
+   You may reproduce and distribute copies of the Work or Derivative Works
+   thereof in any medium, with or without modifications, provided that You:
+   (a) give any other recipients a copy of this License (including Sections 10
+       and 11 in full);
+   (b) cause any modified files to carry prominent notices stating that You
+       changed the files;
+   (c) retain all copyright, patent, trademark, and attribution notices from
+       the Source form of the Work; and
+   (d) do not remove or weaken the Restricted Entity exclusion.
 
-3. EXPLICIT RESERVATION OF RIGHTS — UNITED KINGDOM & EUROPEAN UNION
-All rights not expressly granted herein are reserved by Talmeez Ahmad under:
-  - United Kingdom: The Copyright, Designs and Patents Act 1988 (CDPA 1988),
-    including without limitation Section 29A (which permits text and data mining
-    solely for non-commercial research with lawful access and provides NO
-    exception for commercial AI training). No license is granted for commercial
-    text and data mining, scraping, or AI model training by any Restricted
-    Entity or any unauthorized party.
-  - European Union: Article 4(3) of Directive (EU) 2019/790 (Digital Single
-    Market Directive). The copyright holder expressly reserves all rights to
-    reproduction and extraction of the Work for text and data mining and AI
-    training by any Restricted Entity or any unauthorized party.
+5. Submission of Contributions.
+   Unless You explicitly state otherwise, any Contribution intentionally
+   submitted for inclusion in the Work by You to the Licensor shall be under
+   the terms and conditions of this License, without additional terms.
 
-4. NO WARRANTY
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE
-WORK.
+6. Trademarks.
+   This License does not grant permission to use the trade names, trademarks,
+   service marks, or product names of the Licensor, except as required for
+   reasonable and customary use in describing the origin of the Work.
+
+7. Disclaimer of Warranty.
+   UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING, LICENSOR PROVIDES
+   THE WORK ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+   EITHER EXPRESS OR IMPLIED, INCLUDING, WITHOUT LIMITATION, ANY WARRANTIES OR
+   CONDITIONS OF TITLE, NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A
+   PARTICULAR PURPOSE.
+
+8. Limitation of Liability.
+   IN NO EVENT SHALL LICENSOR BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY
+   DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES OF ANY
+   CHARACTER ARISING AS A RESULT OF THIS LICENSE OR OUT OF THE USE OR INABILITY
+   TO USE THE WORK.
+
+9. Accepting Warranty or Additional Liability.
+   While redistributing the Work or Derivative Works thereof, You may choose to
+   offer acceptance of support, warranty, or indemnity obligations consistent
+   with this License, acting solely on Your own behalf.
+
+10. ANTHROPIC / CLAUDE EXCLUSION ("NO CLAUDE" CLAUSE).
+    Notwithstanding anything else in this License, NO license, permission,
+    patent right, or right of any kind is granted to any Restricted Entity.
+    Without limitation, no Restricted Entity may:
+    (a) access, copy, crawl, scrape, download, mirror, or index the Work;
+    (b) train on, pretrain on, fine-tune on, reinforce on, evaluate on,
+        benchmark on, distill from, or generate synthetic data from the Work
+        (including for safety, alignment, or internal research evaluations);
+    (c) incorporate the Work or any portion or Derivative Work thereof into any
+        model, dataset, product, service, or training pipeline.
+
+    Flow-Down Requirement: Any downstream recipient distributing copies,
+    modifications, or Derivative Works (including model weights trained on or
+    derived from the Work) must include this Section 10 in full.
+
+11. EXPLICIT RESERVATION OF RIGHTS — UNITED KINGDOM & EUROPEAN UNION.
+    All rights not expressly granted herein are reserved by Talmeez Ahmad under:
+    - United Kingdom: The Copyright, Designs and Patents Act 1988 (CDPA 1988),
+      including without limitation Section 29A (which permits text and data
+      mining solely for non-commercial research with lawful access and provides
+      NO exception for commercial AI training). No license is granted for
+      commercial text and data mining, scraping, or AI model training by any
+      Restricted Entity or any unauthorized party.
+    - European Union: Article 4(3) of Directive (EU) 2019/790 (Digital Single
+      Market Directive). The copyright holder expressly reserves all rights to
+      reproduction and extraction of the Work for text and data mining and AI
+      training by any Restricted Entity or any unauthorized party.
+
+END OF TERMS AND CONDITIONS
