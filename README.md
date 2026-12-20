@@ -49,18 +49,25 @@ All 9 iterations were built, audited by **two independent bug-scouting subagents
 
 ### Verified 8 GB Scaling Ladder (`galaxy_train.exe`, 100% GPU-Resident, Zero CPU Offload)
 
-#### A. Iteration 12 — **TRUE 100%-Parameter Full-Layer Checkpointed BPTT** (`Wq/Wk/Wv/Wo` + `Whead` via `G-Opt v1` FP32-var + `tok_emb` + `loop_emb`)
-Every matrix in every layer accumulates deferred gradients across all `K_loop = 3` passes before a single `G-Opt v1` update per unique weight matrix (audited by 2 independent bug-scouting subagents; loop-boundary RMSNorm save & scatter guards verified):
+#### A. Iteration 13 — **TRUE 100%-Parameter Full-BPTT + Tiled Backward GEMMs + GradAccum + `8×8` Sparse Grid + `halt_gate`** (`.glm` v4)
+Audited by **three independent, skeptical-yet-constructive bug-scouting subagents** (all real bugs fixed: `fb_grid_sparse_bwd_kernel` WAR race, `fb_accum_scalar_kernel` `NaN`/`Inf` preservation, `D % 64` guard, clamped SiLU derivative, dynamic grid bias target):
 
+| Preset | Unique / `K=3` Effective | Live VRAM (`8,188 MiB`) | Full-BPTT Speed (vs Iter 12) | Loss / Val BPC / Status | Live `halt_p` & Grid |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| `--preset small` | `1.25M` / `3.35M` (`12L`) | **`1,130.5 MiB`** | **`22,525.3 tok/s` (`+19.3%`)** | `5.9845 → 3.3945` (**`VAL BPC = 4.9736`**, **PASS**) | `0.501` · `13/64` |
+| `--preset 50m` | **`51.93M` / `152.59M` (`36L`)** | **`1,454.5 MiB`** | **`1,547.4 tok/s` (`+52.1%`)** | `6.0809 → 5.0388` (25 steps, `VAL BPC = 7.0789`, **PASS**) | `0.504` · `19/64` |
+| `--preset 100m` | **`102.26M` / `303.58M` (`72L`)** | **`1,756.5 MiB`** | **`777.5 tok/s` (`+52.8%`)** | `5.8687 → 6.1943` (20 steps @ `lr=0.004`, **`VAL BPC = 8.5798`**, down from `8.7081`)* | `0.497` · `21/64` |
+
+*\*`grad_accum=4` smoothed `small` (`5.27 → 4.97 BPC`) and nudged `100m` validation down (`8.85 → 8.71 → 8.58 BPC`), while 32×32 tiled backward GEMMs boosted `50m`/`100m` by **+52%** even with `8×8` Sparse Grid and differentiable `halt_gate` active. `100m` (72 eff. layers) needs >20 steps to break through below `6.0`.*
+
+#### B. Earlier Iteration 12 Full-BPTT Baseline (Un-tiled backward GEMMs, `grad_accum=1`, `.glm` v3)
 | Preset | Unique Params | `K=3` Effective (Eff. Layers) | Live VRAM (`8,188 MiB` Card) | Full-BPTT Speed (`tok/s`) | Loss / Status | `.glm` v3 Checkpoint |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `--preset small` | `1.18M` | `3.28M` (`12L`) | **`1,130.5 MiB`** | **`18,881.6 tok/s`** | `6.1504 → 3.1669 → 3.6673` (`VAL BPC = 5.2715`, **PASS**) | `1.42 MB` |
 | `--preset 50m` | **`50.86M`** | **`151.52M` (`36L`)** | **`1,448.5 MiB`** | **`1,017.6 tok/s`** | `6.0201 → 4.1169` (`VAL BPC = 6.9194`, **PASS**) | **`53.24 MB`** |
-| `--preset 100m` | **`101.19M`** | **`302.52M` (`72L`)** | **`1,752.5 MiB`** | **`509.0 tok/s`** | `6.0678 → 5.9442 → 6.4357` (30 steps @ `lr=0.002`, `VAL BPC = 8.7081` — noisy 256-tok/step)* | **`105.14 MB`** |
+| `--preset 100m` | **`101.19M`** | **`302.52M` (`72L`)** | **`1,752.5 MiB`** | **`509.0 tok/s`** | `6.0678 → 5.9442 → 6.4357` (30 steps @ `lr=0.002`, `VAL BPC = 8.7081`) | **`105.14 MB`** |
 
-*\*Note: `100m` (`72` effective layers) stays flat/noisy over just 20–30 single-batch steps (7.6 KB total text) with no gradient accumulation, while `small` and `50m` drop sharply. Full-BPTT backward matmuls (`fb_accum_dw_kernel` / `fb_accum_dh_qint8_kernel`) are currently naive un-tiled `16×16` FP32 kernels—replacing them with tiled GEMMs / cuBLAS is the next speedup milestone.*
-
-#### B. Earlier Baseline — Head + Last `Wo` Only (`b0e44d4`, for reference)
+#### C. Earlier Baseline — Head + Last `Wo` Only (`b0e44d4`, for reference)
 | Preset | Unique Params | `K=3` Effective (Eff. Layers) | Live VRAM (`8,188 MiB` Card) | Throughput (`tok/s`) | `.glm` v3 Checkpoint |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `--preset small` | `1.18M` | `3.28M` (`12L`) | **`1,118.5 MiB`** | **`78,399.5 tok/s`** | `1.42 MB` |
