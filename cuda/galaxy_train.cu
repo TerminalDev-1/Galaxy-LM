@@ -196,12 +196,63 @@ __global__ void fb_rmsnorm_bwd_kernel(
     }
 }
 
-// --- Local M=256 Causal ReLU(s)^2 Multi-Head Attention ---
+// --- Local M=256 Causal + Global M=256 Salience Whiteboard ReLU(s)^2 Multi-Head Attention ---
+
+// Updates read-only per-layer global whiteboard AFTER all K_loop passes & backward finish for layer l.
+// Uses gentle 0.95x decay + salience overwrite so rare early facts survive while louder new facts enter.
+__global__ void fb_salience_write_wb_kernel(
+    const float* __restrict__ K, const float* __restrict__ V,
+    float* __restrict__ G_K, float* __restrict__ G_V, float* __restrict__ G_score,
+    int M, int D, int write_offset) {
+    const int t = blockIdx.x;
+    if (t >= M) return;
+    const int tid = threadIdx.x;
+    const float* kt = K + static_cast<size_t>(t) * D;
+    const float* vt = V + static_cast<size_t>(t) * D;
+
+    float sq = 0.0f;
+    for (int d = tid; d < D; d += blockDim.x) {
+        float kv = kt[d];
+        if (isfinite(kv)) sq += kv * kv;
+    }
+    __shared__ float s_red[256];
+    s_red[tid] = sq;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) s_red[tid] += s_red[tid + stride];
+        __syncthreads();
+    }
+    const float keep_score = sqrtf(s_red[0] / static_cast<float>(D));
+    const int slot = (write_offset + t) % M;
+    // Compute decision strictly on tid==0 and broadcast via shared memory to prevent WAR/RAW race on G_score[slot]!
+    __shared__ bool s_take;
+    if (tid == 0) {
+        float prev = G_score[slot];
+        float decayed = (prev >= 0.0f && isfinite(prev)) ? (prev * 0.95f) : -1.0f;
+        bool take = (isfinite(keep_score) && keep_score >= decayed);
+        s_take = take;
+        if (take) G_score[slot] = keep_score;
+        else if (decayed >= 0.0f) G_score[slot] = decayed;
+    }
+    __syncthreads();
+    if (s_take) {
+        for (int d = tid; d < D; d += blockDim.x) {
+            float kv = kt[d];
+            float vv = vt[d];
+            G_K[static_cast<size_t>(slot) * D + d] = isfinite(kv) ? kv : 0.0f;
+            G_V[static_cast<size_t>(slot) * D + d] = isfinite(vv) ? vv : 0.0f;
+        }
+    }
+}
 
 __global__ void fb_relu2_attn_fwd_kernel(
     const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
-    float* __restrict__ out_Y, float* __restrict__ save_W, float* __restrict__ save_S,
-    int M, int n_heads, int d_head, float eps) {
+    const float* __restrict__ G_K, const float* __restrict__ G_V, const float* __restrict__ G_score,
+    float* __restrict__ out_Y,
+    float* __restrict__ save_W, float* __restrict__ save_S,
+    float* __restrict__ save_GW, float* __restrict__ save_GS,
+    float* __restrict__ d_global_mass_sum, float gm_scale,
+    int M, int n_heads, int d_head, float eps, bool use_global) {
     const int i = blockIdx.x;
     const int h = blockIdx.y;
     if (i >= M || h >= n_heads) return;
@@ -212,6 +263,8 @@ __global__ void fb_relu2_attn_fwd_kernel(
     const float* qi = Q + static_cast<size_t>(i) * D + h * d_head;
     float* sr = save_S + (static_cast<size_t>(h) * M + i) * M;
     float* wr = save_W + (static_cast<size_t>(h) * M + i) * M;
+    float* gsr = use_global ? (save_GS + (static_cast<size_t>(h) * M + i) * M) : nullptr;
+    float* gwr = use_global ? (save_GW + (static_cast<size_t>(h) * M + i) * M) : nullptr;
 
     float local_sum = 0.0f;
     for (int j = tid; j <= i; j += blockDim.x) {
@@ -224,6 +277,26 @@ __global__ void fb_relu2_attn_fwd_kernel(
         wr[j] = u;
         local_sum += u;
     }
+    float global_sum = 0.0f;
+    if (use_global) {
+        for (int g = tid; g < M; g += blockDim.x) {
+            float sc = G_score[g];
+            if (sc >= 0.0f && isfinite(sc)) {
+                const float* kg = G_K + static_cast<size_t>(g) * D + h * d_head;
+                float dot = 0.0f;
+                for (int d = 0; d < d_head; ++d) dot += qi[d] * kg[d];
+                float s = dot * inv_sqrt_d;
+                gsr[g] = s;
+                float u = (isfinite(s) && s > 0.0f) ? (fminf(s, 1e6f) * fminf(s, 1e6f)) : 0.0f;
+                gwr[g] = u;
+                global_sum += u;
+            } else {
+                gsr[g] = 0.0f;
+                gwr[g] = 0.0f;
+            }
+        }
+    }
+
     __shared__ float s_red[256];
     s_red[tid] = local_sum;
     __syncthreads();
@@ -231,9 +304,31 @@ __global__ void fb_relu2_attn_fwd_kernel(
         if (tid < stride) s_red[tid] += s_red[tid + stride];
         __syncthreads();
     }
-    float sum = s_red[0];
-    float inv_z = (sum > 0.0f && isfinite(sum)) ? (1.0f / (sum + eps)) : 0.0f;
+    const float sum_l = s_red[0];
+    __syncthreads();
+
+    float sum_g = 0.0f;
+    if (use_global) {
+        s_red[tid] = global_sum;
+        __syncthreads();
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) s_red[tid] += s_red[tid + stride];
+            __syncthreads();
+        }
+        sum_g = s_red[0];
+        __syncthreads();
+    }
+
+    const float sum = sum_l + sum_g;
+    const float inv_z = (sum > 0.0f && isfinite(sum)) ? (1.0f / (sum + eps)) : 0.0f;
+    if (use_global && tid == 0 && d_global_mass_sum && sum > 0.0f && isfinite(sum)) {
+        atomicAdd(d_global_mass_sum, (sum_g / (sum + eps)) * gm_scale);
+    }
+
     for (int j = tid; j <= i; j += blockDim.x) wr[j] *= inv_z;
+    if (use_global) {
+        for (int g = tid; g < M; g += blockDim.x) gwr[g] *= inv_z;
+    }
     __syncthreads();
 
     for (int d = tid; d < d_head; d += blockDim.x) {
@@ -242,6 +337,12 @@ __global__ void fb_relu2_attn_fwd_kernel(
             float w = wr[j];
             if (w > 0.0f) acc += w * V[static_cast<size_t>(j) * D + h * d_head + d];
         }
+        if (use_global) {
+            for (int g = 0; g < M; ++g) {
+                float w = gwr[g];
+                if (w > 0.0f) acc += w * G_V[static_cast<size_t>(g) * D + h * d_head + d];
+            }
+        }
         out_Y[static_cast<size_t>(i) * D + h * d_head + d] = acc;
     }
 }
@@ -249,9 +350,11 @@ __global__ void fb_relu2_attn_fwd_kernel(
 __global__ void fb_relu2_attn_bwd_kernel(
     const float* __restrict__ dY,
     const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+    const float* __restrict__ G_K, const float* __restrict__ G_V, const float* __restrict__ G_score,
     const float* __restrict__ W, const float* __restrict__ S,
+    const float* __restrict__ GW, const float* __restrict__ GS,
     float* __restrict__ dQ, float* __restrict__ dK, float* __restrict__ dV,
-    int M, int n_heads, int d_head, float eps) {
+    int M, int n_heads, int d_head, float eps, bool use_global) {
     const int i = blockIdx.x;
     const int h = blockIdx.y;
     if (i >= M || h >= n_heads) return;
@@ -263,8 +366,13 @@ __global__ void fb_relu2_attn_bwd_kernel(
     const float* qi  = Q  + static_cast<size_t>(i) * D + h * d_head;
     const float* wr  = W  + (static_cast<size_t>(h) * M + i) * M;
     const float* sr  = S  + (static_cast<size_t>(h) * M + i) * M;
+    const float* gwr = use_global ? (GW + (static_cast<size_t>(h) * M + i) * M) : nullptr;
+    const float* gsr = use_global ? (GS + (static_cast<size_t>(h) * M + i) * M) : nullptr;
 
-    extern __shared__ float s_dw[]; // M floats
+    extern __shared__ float s_buf[]; // 2*M floats when use_global, else M
+    float* s_dw = s_buf;
+    float* s_gdw = use_global ? (s_buf + M) : nullptr;
+
     float local_dot_wdw = 0.0f;
     float local_usum = 0.0f;
     for (int j = tid; j <= i; j += blockDim.x) {
@@ -282,6 +390,25 @@ __global__ void fb_relu2_attn_bwd_kernel(
         if (isfinite(s) && s > 0.0f) {
             float cs = fminf(s, 1e6f);
             local_usum += cs * cs;
+        }
+    }
+    if (use_global) {
+        for (int g = tid; g < M; g += blockDim.x) {
+            float sc = G_score[g];
+            if (sc >= 0.0f && isfinite(sc)) {
+                const float* vg = G_V + static_cast<size_t>(g) * D + h * d_head;
+                float dw = 0.0f;
+                for (int d = 0; d < d_head; ++d) dw += dyi[d] * vg[d];
+                s_gdw[g] = dw;
+                local_dot_wdw += gwr[g] * dw;
+                float s = gsr[g];
+                if (isfinite(s) && s > 0.0f) {
+                    float cs = fminf(s, 1e6f);
+                    local_usum += cs * cs;
+                }
+            } else {
+                s_gdw[g] = 0.0f;
+            }
         }
     }
 
@@ -312,11 +439,31 @@ __global__ void fb_relu2_attn_bwd_kernel(
         }
         s_dw[j] = ds;
     }
+    if (use_global) {
+        for (int g = tid; g < M; g += blockDim.x) {
+            float sc = G_score[g];
+            float s = gsr[g];
+            float ds = 0.0f;
+            if (sc >= 0.0f && isfinite(sc) && isfinite(s) && s > 0.0f && s < 1e6f && z_denom > 0.0f) {
+                ds = (2.0f * s / z_denom) * (s_gdw[g] - dot_wdw) * inv_sqrt_d;
+            }
+            s_gdw[g] = ds;
+        }
+    }
     __syncthreads();
 
     for (int d = tid; d < d_head; d += blockDim.x) {
         float acc = 0.0f;
-        for (int j = 0; j <= i; ++j) acc += s_dw[j] * K[static_cast<size_t>(j) * D + h * d_head + d];
+        for (int j = 0; j <= i; ++j) {
+            float ds = s_dw[j];
+            if (ds != 0.0f) acc += ds * K[static_cast<size_t>(j) * D + h * d_head + d];
+        }
+        if (use_global) {
+            for (int g = 0; g < M; ++g) {
+                float ds = s_gdw[g];
+                if (ds != 0.0f) acc += ds * G_K[static_cast<size_t>(g) * D + h * d_head + d];
+            }
+        }
         dQ[static_cast<size_t>(i) * D + h * d_head + d] = acc;
     }
     for (int j = tid; j <= i; j += blockDim.x) {
@@ -770,6 +917,7 @@ int main(int argc, char** argv) {
     int grad_accum = 4;
     float lr = 0.004f;
     bool use_sparse_grid = true;
+    bool use_global_attn = true;
     std::string preset = "small";
     std::string data_path = "C:\\Galaxy-LM\\data\\shakespeare.txt";
     std::string save_path = "C:\\Galaxy-LM\\galaxy_full.glm";
@@ -792,6 +940,10 @@ int main(int argc, char** argv) {
             use_sparse_grid = false;
         } else if (a == "--sparse-grid") {
             use_sparse_grid = true;
+        } else if (a == "--no-global-attn") {
+            use_global_attn = false;
+        } else if (a == "--global-attn") {
+            use_global_attn = true;
         } else if (a == "--preset" && i + 1 < argc) {
             preset = argv[++i];
         } else if (a == "--data" && i + 1 < argc) data_path = argv[++i];
@@ -830,14 +982,14 @@ int main(int argc, char** argv) {
     const float inv_ln2 = 1.44269504089f;
     const float grid_res_scale = 0.1f;
 
-    std::printf("=== Galaxy-LM FULL-BACKPROP Trainer (Iter 13: Tiled GEMMs + GradAccum + Grid + Halt) ===\n");
+    std::printf("=== Galaxy-LM FULL-BACKPROP Trainer (Iter 14: Local+Global M=256 + Tiled + GradAccum + Grid + Halt) ===\n");
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     std::printf("GPU: %s (%.0f MiB VRAM, SM %d.%d)\n",
                 prop.name, prop.totalGlobalMem / (1024.0 * 1024.0), prop.major, prop.minor);
-    std::printf("Preset: %s | unique=%.2fM | K_loop=%d (%d eff. layers) -> %.2fM eff | D=%d | grad_accum=%d | grid=%s | eff_lr=%.5f\n",
+    std::printf("Preset: %s | unique=%.2fM | K_loop=%d (%d eff. layers) -> %.2fM eff | D=%d | grad_accum=%d | global=%s | grid=%s | eff_lr=%.5f\n",
                 preset.c_str(), unique_params / 1e6, K_loop, n_slots, eff_params / 1e6, D,
-                grad_accum, use_sparse_grid ? "8x8(K=4)" : "off", eff_lr);
+                grad_accum, use_global_attn ? "M256-salience" : "off", use_sparse_grid ? "8x8(K=4)" : "off", eff_lr);
 
     std::ifstream ifs(data_path, std::ios::binary);
     if (!ifs) { std::printf("[FAIL] Cannot open %s\n", data_path.c_str()); return 1; }
@@ -937,6 +1089,22 @@ int main(int argc, char** argv) {
     float *d_dq = nullptr, *d_dk = nullptr, *d_dv = nullptr, *d_dattn = nullptr;
     float *d_dh = nullptr, *d_dh_next = nullptr, *d_dnorm = nullptr, *d_tmp = nullptr;
     float *d_save_W = nullptr, *d_save_S = nullptr;
+    float *d_save_GW = nullptr, *d_save_GS = nullptr, *d_global_mass_sum = nullptr;
+    std::vector<float*> d_gk_wb(n_layers, nullptr), d_gv_wb(n_layers, nullptr), d_gscore_wb(n_layers, nullptr);
+    std::vector<float> h_neg_ones(M, -1.0f);
+    if (use_global_attn) {
+        for (int l = 0; l < n_layers; ++l) {
+            CUDA_CHECK(cudaMalloc(&d_gk_wb[l], md * 4));
+            CUDA_CHECK(cudaMalloc(&d_gv_wb[l], md * 4));
+            CUDA_CHECK(cudaMalloc(&d_gscore_wb[l], M * 4));
+            CUDA_CHECK(cudaMemset(d_gk_wb[l], 0, md * 4));
+            CUDA_CHECK(cudaMemset(d_gv_wb[l], 0, md * 4));
+            CUDA_CHECK(cudaMemcpy(d_gscore_wb[l], h_neg_ones.data(), M * 4, cudaMemcpyHostToDevice));
+        }
+        CUDA_CHECK(cudaMalloc(&d_save_GW, static_cast<size_t>(n_heads) * M * M * 4));
+        CUDA_CHECK(cudaMalloc(&d_save_GS, static_cast<size_t>(n_heads) * M * M * 4));
+        CUDA_CHECK(cudaMalloc(&d_global_mass_sum, 4));
+    }
     float *d_grad_head = nullptr, *d_scratch_v = nullptr;
     float *d_logits = nullptr, *d_dlogits = nullptr, *d_loss = nullptr, *d_step_loss = nullptr;
     float *d_tok_loss = nullptr, *d_p_halt_sum = nullptr, *d_loss_hist = nullptr;
@@ -967,8 +1135,9 @@ int main(int argc, char** argv) {
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     double used_mb = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
-    std::printf("Live VRAM (FULL G-Opt v1 + tiled bwd + K=%d + grid): %.1f MiB / %.0f MiB\n",
-                K_loop, used_mb, total_b / (1024.0 * 1024.0));
+    std::printf("Live VRAM (FULL G-Opt v1 + tiled bwd + K=%d + global=%s + grid=%s): %.1f MiB / %.0f MiB\n",
+                K_loop, use_global_attn ? "on" : "off", use_sparse_grid ? "on" : "off",
+                used_mb, total_b / (1024.0 * 1024.0));
 
     const dim3 b16(16, 16);
     const dim3 g_attn(M, n_heads);
@@ -977,7 +1146,41 @@ int main(int argc, char** argv) {
     const dim3 g_vd_tile((D + 31) / 32, (V + 31) / 32);
     const float inv_ga = 1.0f / static_cast<float>(grad_accum);
 
-    auto run_forward_all = [&](const uint8_t* tp, bool save_ckpts) -> float* {
+    auto reset_whiteboard = [&]() -> cudaError_t {
+        if (!use_global_attn) return cudaSuccess;
+        for (int l = 0; l < n_layers; ++l) {
+            cudaError_t e;
+            if ((e = cudaMemsetAsync(d_gk_wb[l], 0, md * 4)) != cudaSuccess) return e;
+            if ((e = cudaMemsetAsync(d_gv_wb[l], 0, md * 4)) != cudaSuccess) return e;
+            if ((e = cudaMemcpyAsync(d_gscore_wb[l], h_neg_ones.data(), M * 4, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    };
+
+    // Dedicated cold-start-safe Pass 0 whiteboard writer (used after each val chunk so VAL BPC measures live Local+Global!)
+    auto update_whiteboard_pass0 = [&](const uint8_t* tp, int write_off) {
+        if (!use_global_attn) return;
+        float* h_cur = d_h_saved;
+        fb_embed_add_loop_kernel<<<(md + 255) / 256, 256>>>(tp, d_tok_emb, d_loop_emb, h_cur, M, D, V, 0);
+        for (int l = 0; l < n_layers; ++l) {
+            galaxy_cuda::launch_sym_int8_quant_block64(h_cur, d_xq, d_xs, md);
+            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D);
+            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D);
+            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D);
+            fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(
+                d_q, d_k, d_v, d_gk_wb[l], d_gv_wb[l], d_gscore_wb[l],
+                d_attn, d_save_W, d_save_S, d_save_GW, d_save_GS,
+                nullptr, 0.0f, M, n_heads, d_head, 1e-6f, true);
+            // Update whiteboard AFTER reading so every token in this chunk only sees strictly earlier chunks
+            fb_salience_write_wb_kernel<<<M, 128>>>(d_k, d_v, d_gk_wb[l], d_gv_wb[l], d_gscore_wb[l], M, D, write_off);
+            galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md);
+            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D);
+            fb_rmsnorm_res_kernel<<<M, 128>>>(h_cur, d_proj, d_tmp, nullptr, M, D, 1e-5f);
+            cudaMemcpyAsync(d_h_saved, d_tmp, md * 4, cudaMemcpyDeviceToDevice);
+        }
+    };
+
+    auto run_forward_all = [&](const uint8_t* tp, bool save_ckpts, float gm_scale = 0.0f) -> float* {
         float* h_cur = d_h_saved;
         fb_embed_add_loop_kernel<<<(md + 255) / 256, 256>>>(tp, d_tok_emb, d_loop_emb, h_cur, M, D, V, 0);
         int slot = 0;
@@ -991,7 +1194,14 @@ int main(int argc, char** argv) {
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D);
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D);
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D);
-                fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(d_q, d_k, d_v, d_attn, d_save_W, d_save_S, M, n_heads, d_head, 1e-6f);
+                fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(
+                    d_q, d_k, d_v,
+                    use_global_attn ? d_gk_wb[l] : nullptr,
+                    use_global_attn ? d_gv_wb[l] : nullptr,
+                    use_global_attn ? d_gscore_wb[l] : nullptr,
+                    d_attn, d_save_W, d_save_S, d_save_GW, d_save_GS,
+                    d_global_mass_sum, gm_scale,
+                    M, n_heads, d_head, 1e-6f, use_global_attn);
                 galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md);
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D);
                 float* ir_ptr = save_ckpts ? (d_inv_rms_saved + static_cast<size_t>(slot) * M) : nullptr;
@@ -1016,6 +1226,7 @@ int main(int argc, char** argv) {
         // 0. Zero ALL deferred gradient accumulators ONCE per optimizer step
         cudaMemsetAsync(d_step_loss, 0, 4);
         cudaMemsetAsync(d_p_halt_sum, 0, 4);
+        if (use_global_attn) cudaMemsetAsync(d_global_mass_sum, 0, 4);
         cudaMemsetAsync(d_grad_head, 0, n_w_head * 4);
         cudaMemsetAsync(d_d_tok_emb, 0, h_tok.size() * 4);
         cudaMemsetAsync(d_d_loop_emb, 0, h_loop.size() * 4);
@@ -1037,13 +1248,18 @@ int main(int argc, char** argv) {
         const float mb_inv_ga = 1.0f / static_cast<float>(n_mb);
         const float ce_scale = 1.0f / (static_cast<float>(M) * static_cast<float>(n_mb));
 
+        const size_t max_chunks = (train_data.size() - 1) / M;
+        const float gm_scale = 1.0f / static_cast<float>(static_cast<size_t>(n_mb) * n_slots * M * n_heads);
         for (int mb = 0; mb < n_mb; ++mb) {
             size_t seq_idx = static_cast<size_t>(step_id) * grad_accum + mb;
-            size_t off = (seq_idx * 197) % (train_data.size() - M);
+            size_t chunk_id = seq_idx % max_chunks;
+            // Reset whiteboard on wrap-around so future chunks never leak back into chunk 0!
+            if (use_global_attn && chunk_id == 0) reset_whiteboard();
+            size_t off = chunk_id * M; // strict non-overlapping contiguous stride == M (ZERO target leakage!)
             const uint8_t* tp = d_train_all + off;
             const uint8_t* yp = d_train_all + off + 1;
 
-            float* h_final = run_forward_all(tp, true);
+            float* h_final = run_forward_all(tp, true, gm_scale);
             float* h_pre_grid = d_h_saved + static_cast<size_t>(n_slots) * md;
 
             // 1. 128-token chunked LM-head forward + CE loss + Whead grad (tiled) + d_dh (tiled)
@@ -1099,12 +1315,19 @@ int main(int argc, char** argv) {
                         d_p_halt_sum, M, D, loop, K_loop, 0.05f, mb_inv_ga / static_cast<float>(K_loop));
                 }
 
-                // Recompute this single layer's attention activations using exact forward weights
+                // Recompute this single layer's attention activations using exact forward weights & read-only whiteboard
                 galaxy_cuda::launch_sym_int8_quant_block64(h_in, d_xq, d_xs, md);
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D);
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D);
                 galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D);
-                fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(d_q, d_k, d_v, d_attn, d_save_W, d_save_S, M, n_heads, d_head, 1e-6f);
+                fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(
+                    d_q, d_k, d_v,
+                    use_global_attn ? d_gk_wb[l] : nullptr,
+                    use_global_attn ? d_gv_wb[l] : nullptr,
+                    use_global_attn ? d_gscore_wb[l] : nullptr,
+                    d_attn, d_save_W, d_save_S, d_save_GW, d_save_GS,
+                    nullptr, 0.0f,
+                    M, n_heads, d_head, 1e-6f, use_global_attn);
 
                 // Exact RMSNorm backward using clean h_out_clean
                 fb_rmsnorm_bwd_kernel<<<M, 128>>>(d_dh, h_out_clean, ir, d_dnorm, M, D);
@@ -1114,11 +1337,24 @@ int main(int argc, char** argv) {
                 cudaMemsetAsync(d_dattn, 0, md * 4);
                 fb_accum_dh_qint8_tiled_kernel<<<g_md_tile, b16>>>(d_dnorm, Wo[l].w_q, Wo[l].w_s, d_dattn, M, D, D);
 
-                // Exact ReLU(s)^2 causal attention backward -> dQ, dK, dV
+                // Exact Local + Global ReLU(s)^2 attention backward -> dQ (local+global), dK/dV (local)
                 cudaMemsetAsync(d_dk, 0, md * 4);
                 cudaMemsetAsync(d_dv, 0, md * 4);
-                fb_relu2_attn_bwd_kernel<<<g_attn, 128, M * sizeof(float)>>>(
-                    d_dattn, d_q, d_k, d_v, d_save_W, d_save_S, d_dq, d_dk, d_dv, M, n_heads, d_head, 1e-6f);
+                const size_t bwd_smem = (use_global_attn ? 2u : 1u) * static_cast<size_t>(M) * sizeof(float);
+                fb_relu2_attn_bwd_kernel<<<g_attn, 128, bwd_smem>>>(
+                    d_dattn, d_q, d_k, d_v,
+                    use_global_attn ? d_gk_wb[l] : nullptr,
+                    use_global_attn ? d_gv_wb[l] : nullptr,
+                    use_global_attn ? d_gscore_wb[l] : nullptr,
+                    d_save_W, d_save_S, d_save_GW, d_save_GS,
+                    d_dq, d_dk, d_dv, M, n_heads, d_head, 1e-6f, use_global_attn);
+
+                // Update read-only global salience whiteboard ONCE after all K_loop reads for layer l are done!
+                if (use_global_attn && loop == 0 && do_update) {
+                    int write_off = static_cast<int>((chunk_id * 73) % M);
+                    fb_salience_write_wb_kernel<<<M, 128>>>(
+                        d_k, d_v, d_gk_wb[l], d_gv_wb[l], d_gscore_wb[l], M, D, write_off);
+                }
 
                 // Residual path: d_dh_next = d_dnorm + dQ@Wq + dK@Wk + dV@Wv (all tiled!)
                 cudaMemcpyAsync(d_dh_next, d_dnorm, md * 4, cudaMemcpyDeviceToDevice);
@@ -1196,9 +1432,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Live telemetry for halt_gate & 8x8 sparse grid
+    // Live telemetry for halt_gate, global attention mass & 8x8 sparse grid
     float p_halt_last = 0.0f;
     CUDA_CHECK(cudaMemcpy(&p_halt_last, d_p_halt_sum, 4, cudaMemcpyDeviceToHost));
+    float global_mass_last = 0.0f;
+    if (use_global_attn) {
+        CUDA_CHECK(cudaMemcpy(&global_mass_last, d_global_mass_sum, 4, cudaMemcpyDeviceToHost));
+    }
     int grid_active = 0;
     if (use_sparse_grid) {
         std::vector<float> h_gcnt(n_grid_blocks, 0.0f);
@@ -1206,7 +1446,8 @@ int main(int argc, char** argv) {
         for (float c : h_gcnt) if (c > 0.0f) grid_active++;
     }
 
-    // Held-out validation BPC
+    // Held-out validation BPC (reset whiteboard first so ZERO train text leaks into val, then populate chunk-by-chunk!)
+    CUDA_CHECK(reset_whiteboard());
     float val_sum = 0.0f;
     const int val_chunks = std::min(16, static_cast<int>((val_data.size() - 1) / M));
     for (int vc = 0; vc < val_chunks; ++vc) {
@@ -1227,6 +1468,7 @@ int main(int argc, char** argv) {
         float vl = 0.0f;
         CUDA_CHECK(cudaMemcpy(&vl, d_loss, 4, cudaMemcpyDeviceToHost));
         val_sum += vl;
+        if (use_global_attn) update_whiteboard_pass0(d_tok, (vc * 73) % M);
     }
     float val_bpc = (val_sum / val_chunks) * inv_ln2;
     double tps = (total_ms > 0.0f) ? (static_cast<double>(steps) * grad_accum * M * 1000.0 / total_ms) : 0.0;
@@ -1287,8 +1529,8 @@ int main(int argc, char** argv) {
 
     bool loss_ok = (steps == 1) ? true : (h_losses.back() < h_losses.front());
     bool ok = all_finite && std::isfinite(val_bpc) && saved && loss_ok && used_mb <= 7168.0;
-    std::printf("  >> VAL BPC = %.4f | FULL-BPTT Throughput = %.1f tok/s | VRAM = %.1f MiB | halt_p=%.3f | grid=%d/64\n",
-                val_bpc, tps, used_mb, p_halt_last, use_sparse_grid ? grid_active : 0);
+    std::printf("  >> VAL BPC = %.4f | FULL-BPTT Throughput = %.1f tok/s | VRAM = %.1f MiB | g_mass=%.3f | halt_p=%.3f | grid=%d/64\n",
+                val_bpc, tps, used_mb, global_mass_last, p_halt_last, use_sparse_grid ? grid_active : 0);
     std::printf("  >> Checkpoint v%u: %s (%zu bytes, CRC32=0x%08X, %s)\n",
                 hdr.version, save_path.c_str(), sizeof(hdr) + payload.size(), crc, saved ? "OK" : "FAIL");
     std::printf("[%s] Galaxy-LM Full-Backprop Run\n", ok ? "PASS" : "FAIL");
@@ -1313,6 +1555,12 @@ int main(int argc, char** argv) {
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_attn); cudaFree(d_proj);
     cudaFree(d_dq); cudaFree(d_dk); cudaFree(d_dv); cudaFree(d_dattn);
     cudaFree(d_dh); cudaFree(d_dh_next); cudaFree(d_dnorm); cudaFree(d_tmp);
+    if (use_global_attn) {
+        for (int l = 0; l < n_layers; ++l) {
+            cudaFree(d_gk_wb[l]); cudaFree(d_gv_wb[l]); cudaFree(d_gscore_wb[l]);
+        }
+        cudaFree(d_save_GW); cudaFree(d_save_GS); cudaFree(d_global_mass_sum);
+    }
     cudaFree(d_save_W); cudaFree(d_save_S); cudaFree(d_grad_head); cudaFree(d_scratch_v);
     cudaFree(d_logits); cudaFree(d_dlogits); cudaFree(d_loss); cudaFree(d_step_loss);
     cudaFree(d_tok_loss); cudaFree(d_p_halt_sum); cudaFree(d_loss_hist);
