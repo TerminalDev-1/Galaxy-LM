@@ -453,7 +453,7 @@ void gopt_v1_step_cpu(
             col_sq[c] += g2;
         }
     }
-    float total_mean_v = 0.0f;
+    double total_mean_v_sum = 0.0;
     std::vector<float> r_v(static_cast<size_t>(rows));
     std::vector<float> c_v(static_cast<size_t>(cols));
     for (int r = 0; r < rows; ++r) {
@@ -464,9 +464,12 @@ void gopt_v1_step_cpu(
         if (!std::isfinite(rv) || rv < 0.0f) rv = 0.0f;
         r_v[r] = rv;
         row_rms_f32[r] = rv;
-        total_mean_v += rv;
+        total_mean_v_sum += static_cast<double>(rv);
     }
-    total_mean_v /= static_cast<float>(rows);
+    float total_mean_v = std::isfinite(total_mean_v_sum)
+                             ? (static_cast<float>(total_mean_v_sum) / static_cast<float>(rows))
+                             : 0.0f;
+    if (!std::isfinite(total_mean_v) || total_mean_v < 0.0f) total_mean_v = 0.0f;
     for (int c = 0; c < cols; ++c) {
         float prev = col_rms_f32[c];
         if (!std::isfinite(prev) || prev < 0.0f) prev = 0.0f;

@@ -523,11 +523,10 @@ __device__ __forceinline__ float d_hash_uniform01(uint32_t seed, uint32_t step, 
     return static_cast<float>(x & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
 }
 
-// Stage 1a: update FP32 row_rms and accumulate mean into d_total_mean_v[0]
+// Stage 1a: update FP32 row_rms (reduction moved to deterministic Stage 1c)
 __global__ void gopt_v1_row_rms_kernel(
     const float* __restrict__ grad,
     float* __restrict__ row_rms,
-    float* __restrict__ d_total_mean_v,
     int rows, int cols, float beta2, float safe_clip) {
 
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -546,7 +545,23 @@ __global__ void gopt_v1_row_rms_kernel(
     float rv = beta2 * prev + (1.0f - beta2) * (sq / static_cast<float>(cols));
     if (!isfinite(rv) || rv < 0.0f) rv = 0.0f;
     row_rms[r] = rv;
-    atomicAdd(d_total_mean_v, rv); // Sum un-divided rv; divide once by rows in Stage 2
+}
+
+// Stage 1c: deterministic sequential sum of row_rms[0..rows-1] matching gopt_v1_step_cpu order
+// (eliminates non-deterministic FP32 atomicAdd accumulation order).
+__global__ void gopt_v1_sum_row_rms_kernel(
+    const float* __restrict__ row_rms,
+    float* __restrict__ d_total_mean_v,
+    int rows) {
+
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        double sum = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            float rv = row_rms[r];
+            if (isfinite(rv) && rv >= 0.0f) sum += static_cast<double>(rv);
+        }
+        d_total_mean_v[0] = isfinite(sum) ? static_cast<float>(sum) : 0.0f; // Divide once by rows in Stage 2
+    }
 }
 
 // Stage 1b: update FP32 col_rms
@@ -618,6 +633,8 @@ __global__ void gopt_v1_update_block64_kernel(
     float max_abs_g = s_buf[0];
     __syncthreads();
     float g_clip = 1.0f;
+    // max_abs_g is loaded from shared s_buf[0] after __syncthreads(), so it is strictly
+    // block-uniform across all 64 threads; the barriers inside this branch never diverge.
     if (max_abs_g > 0.0f) {
         float gn = g_fin / max_abs_g;
         s_buf[k] = gn * gn;
@@ -847,10 +864,12 @@ cudaError_t launch_gopt_v1_step(
     const float bc1 = (safe_beta1 < 1.0f) ? fmaxf(1.0f - powf(safe_beta1, static_cast<float>(eff_step)), 1e-6f) : 1.0f;
     const float bc2 = (safe_beta2 < 1.0f) ? fmaxf(1.0f - powf(safe_beta2, static_cast<float>(eff_step)), 1e-6f) : 1.0f;
 
-    cudaError_t err = cudaMemsetAsync(d_scratch_total_mean_v, 0, sizeof(float), stream);
-    if (err != cudaSuccess) return err;
     gopt_v1_row_rms_kernel<<<static_cast<int>(r_grid), static_cast<int>(threads), 0, stream>>>(
-        d_grad, d_row_rms, d_scratch_total_mean_v, rows, cols, safe_beta2, safe_clip);
+        d_grad, d_row_rms, rows, cols, safe_beta2, safe_clip);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    gopt_v1_sum_row_rms_kernel<<<1, 1, 0, stream>>>(
+        d_row_rms, d_scratch_total_mean_v, rows);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
     gopt_v1_col_rms_kernel<<<static_cast<int>(c_grid), static_cast<int>(threads), 0, stream>>>(

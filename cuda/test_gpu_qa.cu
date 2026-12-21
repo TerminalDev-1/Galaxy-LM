@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
@@ -359,7 +360,7 @@ int main() {
         int wq_diff = 0, ws_diff = 0, mp_diff = 0, ms_diff = 0, rr_diff = 0, cr_diff = 0;
         for (size_t i = 0; i < n; ++i) if (g_wq[i] != c_wq[i]) wq_diff++;
         for (size_t b = 0; b < n_blocks; ++b) {
-            if (g_ws[b] != c_ws[b]) ws_diff++;
+            if (g_ws[b] != c_ws[b] || !std::isfinite(galaxy::f16_to_f32(g_ws[b]))) ws_diff++;
             if (g_ms[b] != c_ms[b] || !std::isfinite(galaxy::f16_to_f32(g_ms[b]))) ms_diff++;
         }
         for (size_t i = 0; i < n_packed; ++i) if (g_mp[i] != c_mp[i]) mp_diff++;
@@ -777,6 +778,81 @@ int main() {
         bool ok = ok_attn && ok_grid;
         std::printf("[%s] GPU Test 8c: Overflow guards (ReLU2 M=512 y=%.4f, grid_sum=%.4f, cnt=%d)\n",
                     ok ? "PASS" : "FAIL", g_Y[511 * d_head], wsum, gc);
+        if (!ok) return 1;
+    }
+
+    // 8d. G-Opt v1 all-zero gradient (max_abs_g == 0) with non-zero initial weights & momentum (odd tail 5x67)
+    // Verifies the block-uniform branch in gopt_v1_update_block64_kernel skips reduction safely,
+    // actually decays rms/momentum and moves weights (not a no-op), and matches CPU bit-for-bit.
+    {
+        const int rows = 5, cols = 67;
+        const size_t k_blocks = (static_cast<size_t>(cols) + 63) / 64;
+        const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        const size_t nb = static_cast<size_t>(rows) * k_blocks;
+        const size_t np = static_cast<size_t>(rows) * ((static_cast<size_t>(cols) + 1) / 2);
+
+        std::vector<int8_t> init_wq(n, 40), c_wq = init_wq, g_wq = init_wq;
+        std::vector<uint16_t> c_ws(nb, galaxy::f32_to_f16(0.01f)), g_ws = c_ws;
+        std::vector<uint8_t> c_mp(np, galaxy::pack_sym_int4_pair(3, -2)), g_mp = c_mp;
+        std::vector<uint16_t> c_ms(nb, galaxy::f32_to_f16(0.05f)), g_ms = c_ms;
+        std::vector<float> c_rr(rows, 0.25f), c_cr(cols, 0.25f), g_rr = c_rr, g_cr = c_cr;
+        std::vector<float> h_zero_grad(n, 0.0f);
+        galaxy::GOptV1Hyper hp; hp.lr = 0.01f; hp.eps = 1e-4f;
+
+        int8_t* d_wq = nullptr; half *d_ws = nullptr, *d_ms = nullptr;
+        uint8_t* d_mp = nullptr; float *d_rr = nullptr, *d_cr = nullptr, *d_g = nullptr, *d_sc = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_wq, n)); CUDA_CHECK(cudaMalloc(&d_ws, nb * 2));
+        CUDA_CHECK(cudaMalloc(&d_mp, np)); CUDA_CHECK(cudaMalloc(&d_ms, nb * 2));
+        CUDA_CHECK(cudaMalloc(&d_rr, rows * 4)); CUDA_CHECK(cudaMalloc(&d_cr, cols * 4));
+        CUDA_CHECK(cudaMalloc(&d_g, n * 4)); CUDA_CHECK(cudaMalloc(&d_sc, 4));
+        CUDA_CHECK(cudaMemcpy(d_wq, g_wq.data(), n, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ws, g_ws.data(), nb * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mp, g_mp.data(), np, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ms, g_ms.data(), nb * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rr, g_rr.data(), rows * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cr, g_cr.data(), cols * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_g, h_zero_grad.data(), n * 4, cudaMemcpyHostToDevice));
+
+        galaxy::gopt_v1_step_cpu(c_wq, c_ws, c_mp, c_ms, c_rr, c_cr, h_zero_grad.data(), rows, cols, hp, 3);
+        CUDA_CHECK(galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_g, d_sc,
+                                                    rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
+                                                    hp.grad_rms_clip, hp.eps, hp.seed, 3));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(g_wq.data(), d_wq, n, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_ws.data(), d_ws, nb * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_mp.data(), d_mp, np, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_ms.data(), d_ms, nb * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_rr.data(), d_rr, rows * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_cr.data(), d_cr, cols * 4, cudaMemcpyDeviceToHost));
+        cudaFree(d_wq); cudaFree(d_ws); cudaFree(d_mp); cudaFree(d_ms);
+        cudaFree(d_rr); cudaFree(d_cr); cudaFree(d_g); cudaFree(d_sc);
+
+        int wq_diff = 0, ws_diff = 0, mp_diff = 0, ms_diff = 0, rr_diff = 0, cr_diff = 0, wq_moved = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (g_wq[i] != c_wq[i]) wq_diff++;
+            if (g_wq[i] != init_wq[i]) wq_moved++;
+        }
+        bool decay_ok = true;
+        for (size_t b = 0; b < nb; ++b) {
+            float ws_v = galaxy::f16_to_f32(g_ws[b]);
+            float ms_v = galaxy::f16_to_f32(g_ms[b]);
+            if (g_ws[b] != c_ws[b] || !std::isfinite(ws_v) || ws_v <= 0.0f) ws_diff++;
+            if (g_ms[b] != c_ms[b] || !std::isfinite(ms_v)) ms_diff++;
+            if (!(ms_v > 0.0f && ms_v < 0.05f)) decay_ok = false;
+        }
+        for (size_t i = 0; i < np; ++i) if (g_mp[i] != c_mp[i]) mp_diff++;
+        for (int r = 0; r < rows; ++r) {
+            if (!std::isfinite(g_rr[r]) || std::memcmp(&g_rr[r], &c_rr[r], sizeof(float)) != 0) rr_diff++;
+            if (!(g_rr[r] > 0.0f && g_rr[r] < 0.25f)) decay_ok = false;
+        }
+        for (int c = 0; c < cols; ++c) {
+            if (!std::isfinite(g_cr[c]) || std::memcmp(&g_cr[c], &c_cr[c], sizeof(float)) != 0) cr_diff++;
+            if (!(g_cr[c] > 0.0f && g_cr[c] < 0.25f)) decay_ok = false;
+        }
+        bool ok = (wq_diff == 0 && ws_diff == 0 && mp_diff == 0 && ms_diff == 0 && rr_diff == 0 && cr_diff == 0 &&
+                   decay_ok && wq_moved > 0);
+        std::printf("[%s] GPU Test 8d: G-Opt v1 zero-grad 5x67 (max_abs_g==0, wq=%d ws=%d mp=%d ms=%d rr=%d cr=%d moved=%d)\n",
+                    ok ? "PASS" : "FAIL", wq_diff, ws_diff, mp_diff, ms_diff, rr_diff, cr_diff, wq_moved);
         if (!ok) return 1;
     }
 

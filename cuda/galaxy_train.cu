@@ -36,22 +36,26 @@
     } \
 } while (0)
 
-static uint32_t crc32_bytes(const uint8_t* data, size_t len) {
-    static uint32_t table[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
+static uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
+    struct CrcTable {
+        uint32_t t[256];
+        CrcTable() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                t[i] = c;
+            }
         }
-        init = true;
-    }
-    uint32_t crc = 0xFFFFFFFFu;
+    };
+    static const CrcTable kTable;
     for (size_t i = 0; i < len; ++i) {
-        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+        crc = kTable.t[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
-    return ~crc;
+    return crc;
+}
+
+static uint32_t crc32_bytes(const uint8_t* data, size_t len) {
+    return ~crc32_update(0xFFFFFFFFu, data, len);
 }
 
 #pragma pack(push, 1)
@@ -1024,8 +1028,8 @@ int main(int argc, char** argv) {
     bool use_sparse_grid = true;
     bool use_global_attn = true;
     std::string preset = "small";
-    std::string data_path = "C:\\Galaxy-LM\\data\\shakespeare.txt";
-    std::string save_path = "C:\\Galaxy-LM\\galaxy_full.glm";
+    std::string data_path = "data/shakespeare.txt";
+    std::string save_path = "galaxy_full.glm";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1704,12 +1708,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Read-back self-verification of written .glm full 52-byte header, exact file size, and IEEE CRC32
+    bool ckpt_verified = false;
+    if (saved) {
+        std::ifstream vifs(save_path, std::ios::binary);
+        GlmUnifiedHeader vhdr{};
+        if (vifs.read(reinterpret_cast<char*>(&vhdr), sizeof(vhdr)) &&
+            std::memcmp(&vhdr, &hdr, sizeof(hdr)) == 0) {
+            std::vector<uint8_t> buf(4u * 1024u * 1024u);
+            uint32_t vcrc = 0xFFFFFFFFu;
+            uint64_t total_read = 0;
+            while (vifs) {
+                vifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+                std::streamsize got = vifs.gcount();
+                if (got > 0) {
+                    vcrc = crc32_update(vcrc, buf.data(), static_cast<size_t>(got));
+                    total_read += static_cast<uint64_t>(got);
+                }
+            }
+            vcrc = ~vcrc;
+            ckpt_verified = (vifs.eof() && !vifs.bad() &&
+                             total_read == vhdr.payload_bytes &&
+                             vcrc == vhdr.payload_crc32);
+        }
+    }
+
     bool loss_ok = (steps == 1) ? true : (h_losses.back() < h_losses.front());
-    bool ok = (first_cuda_err == cudaSuccess) && all_finite && std::isfinite(val_bpc) && saved && loss_ok && used_mb <= 7168.0;
+    bool ok = (first_cuda_err == cudaSuccess) && all_finite && std::isfinite(val_bpc) && saved && ckpt_verified && loss_ok && used_mb <= 7168.0;
     std::printf("  >> VAL BPC = %.4f | FULL-BPTT Throughput = %.1f tok/s | VRAM = %.1f MiB | g_mass=%.3f | halt_p=%.3f | grid=%.1f/64 (%dL)\n",
                 val_bpc, tps, used_mb, global_mass_last, p_halt_last, grid_active_avg, n_grid_layers);
     std::printf("  >> Checkpoint v%u: %s (%zu bytes, CRC32=0x%08X, %s)\n",
-                hdr.version, save_path.c_str(), sizeof(hdr) + payload.size(), crc, saved ? "OK" : "FAIL");
+                hdr.version, save_path.c_str(), sizeof(hdr) + payload.size(), crc,
+                ckpt_verified ? "OK (verified)" : (saved ? "FAIL (read-back verification failed)" : "FAIL"));
     std::printf("[%s] Galaxy-LM Full-Backprop Run\n", ok ? "PASS" : "FAIL");
 
     cudaEventDestroy(t0); cudaEventDestroy(t1);

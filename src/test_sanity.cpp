@@ -167,6 +167,7 @@ static void test_salience_global_write() {
 }
 
 static void test_gopt_v1() {
+    const int fail_before = g_failures;
     for (int a = -7; a <= 7; ++a) {
         for (int b = -7; b <= 7; ++b) {
             uint8_t p = pack_sym_int4_pair(static_cast<int8_t>(a), static_cast<int8_t>(b));
@@ -246,7 +247,50 @@ static void test_gopt_v1() {
         CHECK(dl_after[0] < 0.494f, "G-Opt v1 deep-layer adaptive step crushed by eps mismatch");
     }
 
-    std::printf("[PASS] Test 4: G-Opt v1 INT4 Momentum + Stochastic INT8 (mean_w 0.500 -> %.4f, spike/1e20/deep-layer safe)\n", mean_w);
+    // All-zero gradient (max_abs_g == 0) with non-zero initial weights & momentum
+    {
+        const int zr = 4, zc = 64;
+        const size_t zn = zr * zc, znb = zr, znp = zr * 32;
+        std::vector<int8_t> z_wq(zn, 40);
+        std::vector<uint16_t> z_ws(znb, f32_to_f16(0.01f));
+        std::vector<uint8_t> z_mp(znp, pack_sym_int4_pair(3, -2));
+        std::vector<uint16_t> z_ms(znb, f32_to_f16(0.05f));
+        std::vector<float> z_rr(zr, 0.25f), z_cr(zc, 0.25f);
+        std::vector<float> z_g(zn, 0.0f);
+        GOptV1Hyper zhp; zhp.lr = 0.01f; zhp.eps = 1e-4f;
+        gopt_v1_step_cpu(z_wq, z_ws, z_mp, z_ms, z_rr, z_cr, z_g.data(), zr, zc, zhp, 3);
+        for (int r = 0; r < zr; ++r) {
+            CHECK(std::isfinite(z_rr[r]) && z_rr[r] < 0.25f && z_rr[r] > 0.0f,
+                  "G-Opt v1 zero-grad row_rms failed to decay cleanly");
+        }
+        for (int c = 0; c < zc; ++c) {
+            CHECK(std::isfinite(z_cr[c]) && z_cr[c] < 0.25f && z_cr[c] > 0.0f,
+                  "G-Opt v1 zero-grad col_rms failed to decay cleanly");
+        }
+        for (size_t b = 0; b < znb; ++b) {
+            float ws_v = f16_to_f32(z_ws[b]);
+            float ms_v = f16_to_f32(z_ms[b]);
+            CHECK(std::isfinite(ws_v) && ws_v > 0.0f, "G-Opt v1 zero-grad invalid weight scale");
+            CHECK(std::isfinite(ms_v) && ms_v > 0.0f && ms_v < 0.05f,
+                  "G-Opt v1 zero-grad momentum scale failed to decay cleanly");
+        }
+        std::vector<float> z_after;
+        dequantize_sym_int8_block64(z_wq.data(), z_ws.data(), zn, z_after);
+        for (float x : z_after) CHECK(std::isfinite(x), "G-Opt v1 zero-grad produced non-finite weight");
+        // Even cols have +0.15 momentum -> mean weight decreases below 0.40; odd cols have -0.10 -> increases above 0.40
+        double mean_even = 0.0, mean_odd = 0.0;
+        for (size_t i = 0; i < zn; ++i) {
+            if ((i & 1) == 0) mean_even += z_after[i];
+            else mean_odd += z_after[i];
+        }
+        mean_even /= static_cast<double>(zn / 2);
+        mean_odd /= static_cast<double>(zn / 2);
+        CHECK(mean_even < 0.398 && mean_odd > 0.401,
+              "G-Opt v1 zero-grad failed to apply momentum step to weights");
+    }
+
+    std::printf("[%s] Test 4: G-Opt v1 INT4 Momentum + Stochastic INT8 (mean_w 0.500 -> %.4f, spike/1e20/deep-layer/zero-grad safe)\n",
+                g_failures == fail_before ? "PASS" : "FAIL", mean_w);
 }
 
 static void test_grid_router_and_bias_balance() {

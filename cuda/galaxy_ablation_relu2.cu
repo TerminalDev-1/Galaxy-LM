@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CUDA_CHECK(x) do { \
@@ -568,14 +569,28 @@ static RunResult run_ablation_mode(
     return {last_loss, val_bpc, tps, sparsity};
 }
 
-int main() {
+int main(int argc, char** argv) {
+    std::string data_path = "data/shakespeare.txt";
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--data" && i + 1 < argc) {
+            data_path = argv[++i];
+        } else {
+            std::printf("[FAIL] Unknown or incomplete argument: %s\n", a.c_str());
+            return 1;
+        }
+    }
     std::printf("=== Galaxy-LM Iteration 6: ReLU(s)^2 vs Softmax Real-Text Ablation ===\n");
-    std::ifstream ifs("C:\\Galaxy-LM\\data\\shakespeare.txt", std::ios::binary);
+    std::ifstream ifs(data_path, std::ios::binary);
     if (!ifs) {
-        std::printf("[FAIL] Could not open C:\\Galaxy-LM\\data\\shakespeare.txt\n");
+        std::printf("[FAIL] Could not open %s\n", data_path.c_str());
         return 1;
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (ifs.bad()) {
+        std::printf("[FAIL] I/O error reading %s\n", data_path.c_str());
+        return 1;
+    }
     size_t split = static_cast<size_t>(data.size() * 0.9);
     std::vector<uint8_t> train_data(data.begin(), data.begin() + split);
     std::vector<uint8_t> val_data(data.begin() + split, data.end());
@@ -595,5 +610,5 @@ int main() {
     std::printf("ReLU(s)^2: Val BPC = %.4f | Exact-Zero Sparsity = %4.1f%% | %.1f tok/s\n",
                 r_relu.val_bpc, r_relu.sparsity_pct, r_relu.tok_per_sec);
     std::printf("Delta BPC (ReLU^2 - Softmax): %+.4f\n", r_relu.val_bpc - r_soft.val_bpc);
-    return 0;
+    return (std::isfinite(r_soft.val_bpc) && std::isfinite(r_relu.val_bpc)) ? 0 : 1;
 }
