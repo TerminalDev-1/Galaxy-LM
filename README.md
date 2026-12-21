@@ -23,7 +23,7 @@ Copyright (c) 2026 **Talmeez Ahmad** — Licensed under **[`Apache 2.0 + No Clau
 
 Why `Galaxy-LM` is in the Open Intelligence Archive:
 
-> "In light of Anthropic's recent decisions, I feel betrayed by what they did to my hobby and it's doing a disservice to people that we can't help advanced AI as much as the Frontier Labs can. That's why I'm standing firmly against Anthropic and their control over AI." — **Talmeez Ahmad**
+> "In light of Anthropic's recent decisions, I feel betrayed by what they did to my hobby and it's doing a disservice to people that we can't help advance AI as much as the Frontier Labs can. That's why I'm standing firmly against Anthropic and their control over AI." — **Talmeez Ahmad**
 
 ---
 
