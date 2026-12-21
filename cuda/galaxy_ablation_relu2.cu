@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <vector>
 
@@ -326,9 +328,13 @@ __global__ void ce_fwd_bwd_kernel(
     float rsum = s_red[0];
     float inv_s = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
 
-    if (tid == 0 && rsum > 0.0f && isfinite(lr[tgt])) {
-        float p = expf(lr[tgt] - rmax) * inv_s;
-        atomicAdd(d_loss, -logf(fmaxf(p, 1e-12f)) * inv_M);
+    if (tid == 0) {
+        if (rsum <= 0.0f || !isfinite(lr[tgt])) {
+            atomicAdd(d_loss, nanf(""));
+        } else {
+            float p = expf(lr[tgt] - rmax) * inv_s;
+            atomicAdd(d_loss, -logf(fmaxf(p, 1e-12f)) * inv_M);
+        }
     }
     if (d_logits) {
         for (int v = tid; v < V; v += blockDim.x) {
@@ -371,23 +377,31 @@ static RunResult run_ablation_mode(
     std::vector<float> h_wq = init_vec(n_mat), h_wk = init_vec(n_mat), h_wv = init_vec(n_mat), h_wo = init_vec(n_mat);
     std::vector<float> h_wh = init_vec(n_head);
 
-    auto alloc_param = [&](const std::vector<float>& h, float** W, float** m, float** v, float** g) {
+    auto alloc_param = [&](const std::vector<float>& h, float** W, float** m, float** v, float** g) -> bool {
         size_t bytes = h.size() * sizeof(float);
-        cudaMalloc(W, bytes); cudaMalloc(m, bytes); cudaMalloc(v, bytes); cudaMalloc(g, bytes);
-        cudaMemcpy(*W, h.data(), bytes, cudaMemcpyHostToDevice);
-        cudaMemset(*m, 0, bytes); cudaMemset(*v, 0, bytes); cudaMemset(*g, 0, bytes);
+        if (cudaMalloc(W, bytes) != cudaSuccess || cudaMalloc(m, bytes) != cudaSuccess ||
+            cudaMalloc(v, bytes) != cudaSuccess || cudaMalloc(g, bytes) != cudaSuccess ||
+            cudaMemcpy(*W, h.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemset(*m, 0, bytes) != cudaSuccess || cudaMemset(*v, 0, bytes) != cudaSuccess ||
+            cudaMemset(*g, 0, bytes) != cudaSuccess) {
+            return false;
+        }
+        return true;
     };
 
     float *emb, *emb_m, *emb_v, *emb_g;
     float *wq, *wq_m, *wq_v, *wq_g, *wk, *wk_m, *wk_v, *wk_g;
     float *wv, *wv_m, *wv_v, *wv_g, *wo, *wo_m, *wo_v, *wo_g;
     float *wh, *wh_m, *wh_v, *wh_g;
-    alloc_param(h_emb, &emb, &emb_m, &emb_v, &emb_g);
-    alloc_param(h_wq, &wq, &wq_m, &wq_v, &wq_g);
-    alloc_param(h_wk, &wk, &wk_m, &wk_v, &wk_g);
-    alloc_param(h_wv, &wv, &wv_m, &wv_v, &wv_g);
-    alloc_param(h_wo, &wo, &wo_m, &wo_v, &wo_g);
-    alloc_param(h_wh, &wh, &wh_m, &wh_v, &wh_g);
+    if (!alloc_param(h_emb, &emb, &emb_m, &emb_v, &emb_g) ||
+        !alloc_param(h_wq, &wq, &wq_m, &wq_v, &wq_g) ||
+        !alloc_param(h_wk, &wk, &wk_m, &wk_v, &wk_g) ||
+        !alloc_param(h_wv, &wv, &wv_m, &wv_v, &wv_g) ||
+        !alloc_param(h_wo, &wo, &wo_m, &wo_v, &wo_g) ||
+        !alloc_param(h_wh, &wh, &wh_m, &wh_v, &wh_g)) {
+        std::printf("[CUDA FAIL] Parameter allocation failed in %s\n", name);
+        std::exit(1);
+    }
 
     float *h, *q, *k, *v, *attn, *proj, *h_out, *logits;
     float *d_logits, *d_h_out, *d_proj, *d_attn, *d_q, *d_k, *d_v, *d_h, *d_h_tmp, *d_loss, *d_loss_hist;
@@ -395,16 +409,27 @@ static RunResult run_ablation_mode(
     unsigned long long* d_zeros;
     uint8_t *d_tok, *d_tgt;
 
-    cudaMalloc(&h, M * D * 4); cudaMalloc(&q, M * D * 4); cudaMalloc(&k, M * D * 4); cudaMalloc(&v, M * D * 4);
-    cudaMalloc(&attn, M * D * 4); cudaMalloc(&proj, M * D * 4); cudaMalloc(&h_out, M * D * 4); cudaMalloc(&logits, M * V * 4);
-    cudaMalloc(&d_logits, M * V * 4); cudaMalloc(&d_h_out, M * D * 4); cudaMalloc(&d_proj, M * D * 4);
-    cudaMalloc(&d_attn, M * D * 4); cudaMalloc(&d_q, M * D * 4); cudaMalloc(&d_k, M * D * 4); cudaMalloc(&d_v, M * D * 4);
-    cudaMalloc(&d_h, M * D * 4); cudaMalloc(&d_h_tmp, M * D * 4); cudaMalloc(&d_loss, 4);
-    cudaMalloc(&d_loss_hist, steps * 4);
-    cudaMalloc(&save_W, static_cast<size_t>(n_heads) * M * M * 4);
-    cudaMalloc(&save_S, static_cast<size_t>(n_heads) * M * M * 4);
-    cudaMalloc(&d_zeros, sizeof(unsigned long long));
-    cudaMalloc(&d_tok, M); cudaMalloc(&d_tgt, M);
+    auto check_ce = [](cudaError_t err, const char* what) {
+        if (err != cudaSuccess) {
+            std::printf("[CUDA FAIL] %s: %s\n", what, cudaGetErrorString(err));
+            std::exit(1);
+        }
+    };
+    check_ce(cudaMalloc(&h, M * D * 4), "alloc h"); check_ce(cudaMalloc(&q, M * D * 4), "alloc q");
+    check_ce(cudaMalloc(&k, M * D * 4), "alloc k"); check_ce(cudaMalloc(&v, M * D * 4), "alloc v");
+    check_ce(cudaMalloc(&attn, M * D * 4), "alloc attn"); check_ce(cudaMalloc(&proj, M * D * 4), "alloc proj");
+    check_ce(cudaMalloc(&h_out, M * D * 4), "alloc h_out"); check_ce(cudaMalloc(&logits, M * V * 4), "alloc logits");
+    check_ce(cudaMalloc(&d_logits, M * V * 4), "alloc d_logits"); check_ce(cudaMalloc(&d_h_out, M * D * 4), "alloc d_h_out");
+    check_ce(cudaMalloc(&d_proj, M * D * 4), "alloc d_proj");
+    check_ce(cudaMalloc(&d_attn, M * D * 4), "alloc d_attn"); check_ce(cudaMalloc(&d_q, M * D * 4), "alloc d_q");
+    check_ce(cudaMalloc(&d_k, M * D * 4), "alloc d_k"); check_ce(cudaMalloc(&d_v, M * D * 4), "alloc d_v");
+    check_ce(cudaMalloc(&d_h, M * D * 4), "alloc d_h"); check_ce(cudaMalloc(&d_h_tmp, M * D * 4), "alloc d_h_tmp");
+    check_ce(cudaMalloc(&d_loss, 4), "alloc d_loss");
+    check_ce(cudaMalloc(&d_loss_hist, steps * 4), "alloc d_loss_hist");
+    check_ce(cudaMalloc(&save_W, static_cast<size_t>(n_heads) * M * M * 4), "alloc save_W");
+    check_ce(cudaMalloc(&save_S, static_cast<size_t>(n_heads) * M * M * 4), "alloc save_S");
+    check_ce(cudaMalloc(&d_zeros, sizeof(unsigned long long)), "alloc d_zeros");
+    check_ce(cudaMalloc(&d_tok, M), "alloc d_tok"); check_ce(cudaMalloc(&d_tgt, M), "alloc d_tgt");
 
     dim3 b16(16, 16);
     dim3 g_mat((D + 15) / 16, (M + 15) / 16);
@@ -417,7 +442,7 @@ static RunResult run_ablation_mode(
     float last_loss = 0.0f;
     unsigned long long total_zeros = 0;
 
-    auto run_train_step = [&](int s, bool save_loss) {
+    auto run_train_step = [&](int s, bool save_loss, bool do_update) {
         size_t off = (static_cast<size_t>(s - 1) * 197) % (train_data.size() - M);
         cudaMemcpy(d_tok, train_data.data() + off, M, cudaMemcpyHostToDevice);
         cudaMemcpy(d_tgt, train_data.data() + off + 1, M, cudaMemcpyHostToDevice);
@@ -460,33 +485,38 @@ static RunResult run_ablation_mode(
         cudaMemsetAsync(emb_g, 0, n_emb * 4);
         emb_bwd_scatter_kernel<<<(M * D + 255) / 256, 256>>>(d_tok, d_h, emb_g, M, D);
 
-        float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(s));
-        float bc2 = 1.0f - std::pow(0.95f, static_cast<float>(s));
-        adamw_step_kernel<<<(n_emb + 255) / 256, 256>>>(emb, emb_m, emb_v, emb_g, n_emb, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
-        adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wq, wq_m, wq_v, wq_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
-        adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wk, wk_m, wk_v, wk_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
-        adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wv, wv_m, wv_v, wv_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
-        adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wo, wo_m, wo_v, wo_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
-        adamw_step_kernel<<<(n_head + 255) / 256, 256>>>(wh, wh_m, wh_v, wh_g, n_head, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+        if (do_update) {
+            float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(s));
+            float bc2 = 1.0f - std::pow(0.95f, static_cast<float>(s));
+            adamw_step_kernel<<<(n_emb + 255) / 256, 256>>>(emb, emb_m, emb_v, emb_g, n_emb, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+            adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wq, wq_m, wq_v, wq_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+            adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wk, wk_m, wk_v, wk_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+            adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wv, wv_m, wv_v, wv_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+            adamw_step_kernel<<<(n_mat + 255) / 256, 256>>>(wo, wo_m, wo_v, wo_g, n_mat, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+            adamw_step_kernel<<<(n_head + 255) / 256, 256>>>(wh, wh_m, wh_v, wh_g, n_head, lr, 0.9f, 0.95f, 1e-8f, bc1, bc2, 0.01f);
+        }
 
         if (save_loss) {
             cudaMemcpyAsync(d_loss_hist + (s - 1), d_loss, 4, cudaMemcpyDeviceToDevice);
         }
     };
 
-    // 2 untimed warmup steps before timing!
-    run_train_step(1, false);
-    run_train_step(2, false);
-    cudaDeviceSynchronize();
+    // 2 untimed warmup steps WITHOUT mutating weights or AdamW moments/bias-correction!
+    run_train_step(1, false, false);
+    run_train_step(2, false, false);
+    check_ce(cudaGetLastError(), "warmup kernel launch");
+    check_ce(cudaDeviceSynchronize(), "warmup sync");
 
     cudaEvent_t t0, t1;
-    cudaEventCreate(&t0); cudaEventCreate(&t1);
-    cudaEventRecord(t0);
-    for (int s = 1; s <= steps; ++s) run_train_step(s, true);
-    cudaEventRecord(t1);
-    cudaEventSynchronize(t1);
+    check_ce(cudaEventCreate(&t0), "create t0");
+    check_ce(cudaEventCreate(&t1), "create t1");
+    check_ce(cudaEventRecord(t0), "record t0");
+    for (int s = 1; s <= steps; ++s) run_train_step(s, true, true);
+    check_ce(cudaGetLastError(), "train loop launch");
+    check_ce(cudaEventRecord(t1), "record t1");
+    check_ce(cudaEventSynchronize(t1), "sync t1");
     float total_ms = 0.0f;
-    cudaEventElapsedTime(&total_ms, t0, t1);
+    check_ce(cudaEventElapsedTime(&total_ms, t0, t1), "elapsed time");
 
     std::vector<float> h_losses(steps, 0.0f);
     cudaMemcpy(h_losses.data(), d_loss_hist, steps * 4, cudaMemcpyDeviceToHost);

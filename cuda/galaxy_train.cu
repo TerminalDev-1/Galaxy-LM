@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -519,7 +520,11 @@ __global__ void fb_chunk_ce_kernel(
 
     if (tid == 0) {
         float ce = 0.0f;
-        if (rsum > 0.0f && tgt >= 0 && tgt < V) {
+        if (rsum <= 0.0f) {
+            // Propagate NaN loudly when an entire logit row is non-finite so all_finite cannot be bypassed!
+            atomicAdd(d_loss_sum, nanf(""));
+            ce = nanf("");
+        } else if (tgt >= 0 && tgt < V) {
             float lt = lr[tgt];
             if (isfinite(lt)) {
                 float p = expf(lt - rmax) * inv_s;
@@ -1157,26 +1162,32 @@ int main(int argc, char** argv) {
         return cudaSuccess;
     };
 
+    // Track first CUDA error across all launch_* wrappers (they call cudaGetLastError(), which clears prior errors)
+    cudaError_t first_cuda_err = cudaSuccess;
+    auto ck_err = [&](cudaError_t e) {
+        if (e != cudaSuccess && first_cuda_err == cudaSuccess) first_cuda_err = e;
+    };
+
     // Dedicated cold-start-safe Pass 0 whiteboard writer (used after each val chunk so VAL BPC measures live Local+Global!)
     auto update_whiteboard_pass0 = [&](const uint8_t* tp, int write_off) {
         if (!use_global_attn) return;
         float* h_cur = d_h_saved;
         fb_embed_add_loop_kernel<<<(md + 255) / 256, 256>>>(tp, d_tok_emb, d_loop_emb, h_cur, M, D, V, 0);
         for (int l = 0; l < n_layers; ++l) {
-            galaxy_cuda::launch_sym_int8_quant_block64(h_cur, d_xq, d_xs, md);
-            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D);
-            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D);
-            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D);
+            ck_err(galaxy_cuda::launch_sym_int8_quant_block64(h_cur, d_xq, d_xs, md));
+            ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D));
+            ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D));
+            ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D));
             fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(
                 d_q, d_k, d_v, d_gk_wb[l], d_gv_wb[l], d_gscore_wb[l],
                 d_attn, d_save_W, d_save_S, d_save_GW, d_save_GS,
                 nullptr, 0.0f, M, n_heads, d_head, 1e-6f, true);
             // Update whiteboard AFTER reading so every token in this chunk only sees strictly earlier chunks
             fb_salience_write_wb_kernel<<<M, 128>>>(d_k, d_v, d_gk_wb[l], d_gv_wb[l], d_gscore_wb[l], M, D, write_off);
-            galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md);
-            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D);
+            ck_err(galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md));
+            ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D));
             fb_rmsnorm_res_kernel<<<M, 128>>>(h_cur, d_proj, d_tmp, nullptr, M, D, 1e-5f);
-            cudaMemcpyAsync(d_h_saved, d_tmp, md * 4, cudaMemcpyDeviceToDevice);
+            ck_err(cudaMemcpyAsync(d_h_saved, d_tmp, md * 4, cudaMemcpyDeviceToDevice));
         }
     };
 
@@ -1189,11 +1200,12 @@ int main(int argc, char** argv) {
                 fb_add_loop_emb_kernel<<<(md + 255) / 256, 256>>>(h_cur, d_loop_emb, M, D, loop);
             }
             for (int l = 0; l < n_layers; ++l) {
-                float* h_nxt = save_ckpts ? (d_h_saved + static_cast<size_t>(slot + 1) * md) : d_tmp;
-                galaxy_cuda::launch_sym_int8_quant_block64(h_cur, d_xq, d_xs, md);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D);
+                float* h_nxt = save_ckpts ? (d_h_saved + static_cast<size_t>(slot + 1) * md)
+                                          : ((h_cur == d_tmp) ? d_h_saved : d_tmp);
+                ck_err(galaxy_cuda::launch_sym_int8_quant_block64(h_cur, d_xq, d_xs, md));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D));
                 fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(
                     d_q, d_k, d_v,
                     use_global_attn ? d_gk_wb[l] : nullptr,
@@ -1202,8 +1214,8 @@ int main(int argc, char** argv) {
                     d_attn, d_save_W, d_save_S, d_save_GW, d_save_GS,
                     d_global_mass_sum, gm_scale,
                     M, n_heads, d_head, 1e-6f, use_global_attn);
-                galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D);
+                ck_err(galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D));
                 float* ir_ptr = save_ckpts ? (d_inv_rms_saved + static_cast<size_t>(slot) * M) : nullptr;
                 fb_rmsnorm_res_kernel<<<M, 128>>>(h_cur, d_proj, h_nxt, ir_ptr, M, D, 1e-5f);
                 h_cur = h_nxt;
@@ -1212,9 +1224,9 @@ int main(int argc, char** argv) {
         }
         if (use_sparse_grid) {
             fb_grid_router_fwd_kernel<<<M, 2 * G>>>(h_cur, d_grid_row_w, d_grid_col_w, d_grid_row_s, d_grid_col_s, M, D, G);
-            galaxy_cuda::launch_grid_rowcol_route(
+            ck_err(galaxy_cuda::launch_grid_rowcol_route(
                 d_grid_row_s, d_grid_col_s, d_grid_bias, d_grid_idx, d_grid_rw, d_grid_cnt,
-                M, G, G, grid_max_k, 0.0f);
+                M, G, G, grid_max_k, 0.0f));
             fb_grid_sparse_fwd_kernel<<<M, 128>>>(
                 h_cur, d_grid_idx, d_grid_rw, d_grid_cnt, d_grid_w, d_grid_out, M, D, B_grid, grid_max_k, grid_res_scale);
             return d_grid_out;
@@ -1251,10 +1263,10 @@ int main(int argc, char** argv) {
         const size_t max_chunks = (train_data.size() - 1) / M;
         const float gm_scale = 1.0f / static_cast<float>(static_cast<size_t>(n_mb) * n_slots * M * n_heads);
         for (int mb = 0; mb < n_mb; ++mb) {
-            size_t seq_idx = static_cast<size_t>(step_id) * grad_accum + mb;
+            size_t seq_idx = do_update ? (static_cast<size_t>(step_id - 1) * grad_accum + mb) : static_cast<size_t>(mb);
             size_t chunk_id = seq_idx % max_chunks;
             // Reset whiteboard on wrap-around so future chunks never leak back into chunk 0!
-            if (use_global_attn && chunk_id == 0) reset_whiteboard();
+            if (use_global_attn && chunk_id == 0) ck_err(reset_whiteboard());
             size_t off = chunk_id * M; // strict non-overlapping contiguous stride == M (ZERO target leakage!)
             const uint8_t* tp = d_train_all + off;
             const uint8_t* yp = d_train_all + off + 1;
@@ -1263,16 +1275,16 @@ int main(int argc, char** argv) {
             float* h_pre_grid = d_h_saved + static_cast<size_t>(n_slots) * md;
 
             // 1. 128-token chunked LM-head forward + CE loss + Whead grad (tiled) + d_dh (tiled)
-            cudaMemsetAsync(d_loss, 0, 4);
-            cudaMemsetAsync(d_dh, 0, md * 4);
-            galaxy_cuda::launch_sym_int8_quant_block64(h_final, d_xq, d_xs, md);
+            ck_err(cudaMemsetAsync(d_loss, 0, 4));
+            ck_err(cudaMemsetAsync(d_dh, 0, md * 4));
+            ck_err(galaxy_cuda::launch_sym_int8_quant_block64(h_final, d_xq, d_xs, md));
 
             for (int off_c = 0; off_c < M; off_c += chunk_size) {
                 int clen = std::min(chunk_size, M - off_c);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(
                     d_xq + static_cast<size_t>(off_c) * D,
                     d_xs + static_cast<size_t>(off_c) * k_blocks_d,
-                    Whead.w_q, Whead.w_s, d_logits, clen, V, D);
+                    Whead.w_q, Whead.w_s, d_logits, clen, V, D));
                 fb_chunk_ce_kernel<<<clen, 128>>>(
                     d_logits, yp + off_c, d_dlogits, d_loss, d_tok_loss + off_c, clen, V, 1.0f / M, ce_scale);
                 fb_accum_dw_tiled_kernel<<<g_vd_tile, b16>>>(
@@ -1316,10 +1328,10 @@ int main(int argc, char** argv) {
                 }
 
                 // Recompute this single layer's attention activations using exact forward weights & read-only whiteboard
-                galaxy_cuda::launch_sym_int8_quant_block64(h_in, d_xq, d_xs, md);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D);
-                galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D);
+                ck_err(galaxy_cuda::launch_sym_int8_quant_block64(h_in, d_xq, d_xs, md));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wq[l].w_q, Wq[l].w_s, d_q, M, D, D));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wk[l].w_q, Wk[l].w_s, d_k, M, D, D));
+                ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wv[l].w_q, Wv[l].w_s, d_v, M, D, D));
                 fb_relu2_attn_fwd_kernel<<<g_attn, 128>>>(
                     d_q, d_k, d_v,
                     use_global_attn ? d_gk_wb[l] : nullptr,
@@ -1377,20 +1389,20 @@ int main(int argc, char** argv) {
 
         // 3. Apply EXACTLY ONE optimizer step per unique parameter tensor on the accumulated gradients!
         if (do_update) {
-            cudaMemcpyAsync(d_loss_hist + (step_id - 1), d_step_loss, 4, cudaMemcpyDeviceToDevice);
-            galaxy_cuda::launch_gopt_v1_step(
+            ck_err(cudaMemcpyAsync(d_loss_hist + (step_id - 1), d_step_loss, 4, cudaMemcpyDeviceToDevice));
+            ck_err(galaxy_cuda::launch_gopt_v1_step(
                 Whead.w_q, Whead.w_s, Whead.m_i4, Whead.m_s, Whead.rr, Whead.cr,
                 d_grad_head, d_scratch_v, V, D, eff_lr, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps,
-                0x1337C0DEu, static_cast<uint32_t>(step_id));
+                0x1337C0DEu, static_cast<uint32_t>(step_id)));
             for (int l = 0; l < n_layers; ++l) {
-                galaxy_cuda::launch_gopt_v1_step(Wo[l].w_q, Wo[l].w_s, Wo[l].m_i4, Wo[l].m_s, Wo[l].rr, Wo[l].cr,
-                                                 d_go[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x2000u + l, static_cast<uint32_t>(step_id));
-                galaxy_cuda::launch_gopt_v1_step(Wq[l].w_q, Wq[l].w_s, Wq[l].m_i4, Wq[l].m_s, Wq[l].rr, Wq[l].cr,
-                                                 d_gq[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x3000u + l, static_cast<uint32_t>(step_id));
-                galaxy_cuda::launch_gopt_v1_step(Wk[l].w_q, Wk[l].w_s, Wk[l].m_i4, Wk[l].m_s, Wk[l].rr, Wk[l].cr,
-                                                 d_gk[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x4000u + l, static_cast<uint32_t>(step_id));
-                galaxy_cuda::launch_gopt_v1_step(Wv[l].w_q, Wv[l].w_s, Wv[l].m_i4, Wv[l].m_s, Wv[l].rr, Wv[l].cr,
-                                                 d_gv[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x5000u + l, static_cast<uint32_t>(step_id));
+                ck_err(galaxy_cuda::launch_gopt_v1_step(Wo[l].w_q, Wo[l].w_s, Wo[l].m_i4, Wo[l].m_s, Wo[l].rr, Wo[l].cr,
+                                                        d_go[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x2000u + l, static_cast<uint32_t>(step_id)));
+                ck_err(galaxy_cuda::launch_gopt_v1_step(Wq[l].w_q, Wq[l].w_s, Wq[l].m_i4, Wq[l].m_s, Wq[l].rr, Wq[l].cr,
+                                                        d_gq[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x3000u + l, static_cast<uint32_t>(step_id)));
+                ck_err(galaxy_cuda::launch_gopt_v1_step(Wk[l].w_q, Wk[l].w_s, Wk[l].m_i4, Wk[l].m_s, Wk[l].rr, Wk[l].cr,
+                                                        d_gk[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x4000u + l, static_cast<uint32_t>(step_id)));
+                ck_err(galaxy_cuda::launch_gopt_v1_step(Wv[l].w_q, Wv[l].w_s, Wv[l].m_i4, Wv[l].m_s, Wv[l].rr, Wv[l].cr,
+                                                        d_gv[l], d_scratch_v, D, D, eff_lr * 0.25f, 0.9f, 0.95f, 0.0f, 1.0f, gopt_eps, 0x5000u + l, static_cast<uint32_t>(step_id)));
             }
             fb_sgd_clip_kernel<<<(h_tok.size() + 255) / 256, 256>>>(d_tok_emb, d_d_tok_emb, h_tok.size(), eff_lr * 0.5f, 1.0f);
             fb_sgd_clip_kernel<<<(h_loop.size() + 255) / 256, 256>>>(d_loop_emb, d_d_loop_emb, h_loop.size(), eff_lr * 0.2f, 1.0f);
@@ -1406,6 +1418,7 @@ int main(int argc, char** argv) {
 
     // Warmup (no weight mutation!)
     run_step(0, false);
+    CUDA_CHECK(first_cuda_err);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -1414,6 +1427,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventCreate(&t1));
     CUDA_CHECK(cudaEventRecord(t0));
     for (int s = 1; s <= steps; ++s) run_step(s, true);
+    CUDA_CHECK(first_cuda_err);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(t1));
     CUDA_CHECK(cudaEventSynchronize(t1));
@@ -1456,15 +1470,16 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_tgt, val_data.data() + off + 1, M, cudaMemcpyHostToDevice));
         float* hv = run_forward_all(d_tok, false);
         CUDA_CHECK(cudaMemsetAsync(d_loss, 0, 4));
-        galaxy_cuda::launch_sym_int8_quant_block64(hv, d_xq, d_xs, md);
+        CUDA_CHECK(galaxy_cuda::launch_sym_int8_quant_block64(hv, d_xq, d_xs, md));
         for (int off_c = 0; off_c < M; off_c += chunk_size) {
             int clen = std::min(chunk_size, M - off_c);
-            galaxy_cuda::launch_sym_int8_gemm_block64_tiled(
+            CUDA_CHECK(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(
                 d_xq + static_cast<size_t>(off_c) * D,
                 d_xs + static_cast<size_t>(off_c) * k_blocks_d,
-                Whead.w_q, Whead.w_s, d_logits, clen, V, D);
+                Whead.w_q, Whead.w_s, d_logits, clen, V, D));
             fb_chunk_ce_kernel<<<clen, 128>>>(d_logits, d_tgt + off_c, nullptr, d_loss, nullptr, clen, V, 1.0f / M, 0.0f);
         }
+        CUDA_CHECK(first_cuda_err);
         float vl = 0.0f;
         CUDA_CHECK(cudaMemcpy(&vl, d_loss, 4, cudaMemcpyDeviceToHost));
         val_sum += vl;

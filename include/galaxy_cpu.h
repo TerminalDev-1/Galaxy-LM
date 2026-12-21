@@ -17,6 +17,7 @@ void    unpack_sym_int4_pair(uint8_t byte, int8_t& lo, int8_t& hi);
 
 // Symmetric INT8 block-64 quantization / dequantization
 void quantize_sym_int8_block64(const float* src, size_t n, std::vector<int8_t>& out_q, std::vector<uint16_t>& out_scales_f16);
+void quantize_sym_int8_block64_2d(const float* src, int rows, int cols, std::vector<int8_t>& out_q, std::vector<uint16_t>& out_scales_f16);
 void dequantize_sym_int8_block64(const int8_t* q, const uint16_t* scales_f16, size_t n, std::vector<float>& out_f32);
 
 // Local M x M causal Normalized Squared ReLU Attention: weight = relu(s)^2 / (sum(relu(s)^2) + eps)

@@ -120,9 +120,13 @@ static void test_relu2_causality_and_contrast() {
         CHECK(row_sum <= 1.0001f, "row weight sum exceeded 1.0");
     }
 
-    // Overflow check: huge scores must NOT produce NaN
-    std::vector<float> Qbig(4 * d_head, 1e12f), Kbig(4 * d_head, 1e12f), Vbig(4 * d_head, 1.0f), Ybig(4 * d_head);
-    relu2_attention_local_causal(Qbig.data(), Kbig.data(), Vbig.data(), 4, d_head, 1e-6f, Ybig.data());
+    // Overflow check: huge scores with large M=512 must NOT overflow to +Inf or collapse to 0
+    std::vector<float> Qbig(512 * d_head, 1e12f), Kbig(512 * d_head, 1e12f), Vbig(512 * d_head, 1.0f), Ybig(512 * d_head);
+    relu2_attention_local_causal(Qbig.data(), Kbig.data(), Vbig.data(), 512, d_head, 1e-6f, Ybig.data());
+    for (int d = 0; d < d_head; ++d) {
+        CHECK(std::isfinite(Ybig[511 * d_head + d]) && Ybig[511 * d_head + d] > 0.99f,
+              "M=512 huge-score ReLU^2 overflowed or collapsed to 0");
+    }
     for (float y : Ybig) CHECK(std::isfinite(y), "s*s overflow produced NaN");
 
     // Global cross-read test (including all-negative -> exact 0 output)
@@ -200,14 +204,49 @@ static void test_gopt_v1() {
     mean_w /= static_cast<double>(n);
     CHECK(mean_w < 0.45, "G-Opt v1 failed to decrease weight along positive gradient");
 
-    // Extreme gradient spike (|g| = 1000 -> previously overflowed FP16 g^2!) + zero eps safety
+    // Extreme gradient spike (|g| = 1000) + zero eps safety
     std::vector<float> huge_grad(n, 1000.0f);
     hp.eps = 0.0f;
     gopt_v1_step_cpu(w_q, w_scales, m_packed, m_scales, row_rms, col_rms, huge_grad.data(), rows, cols, hp, 11);
     dequantize_sym_int8_block64(w_q.data(), w_scales.data(), n, w_after);
     for (float x : w_after) CHECK(std::isfinite(x), "G-Opt v1 huge-grad/zero-eps produced NaN");
 
-    std::printf("[PASS] Test 4: G-Opt v1 INT4 Momentum + Stochastic INT8 (mean_w 0.500 -> %.4f, spike-safe)\n", mean_w);
+    // Extreme FP32 square-overflow spike (|g| = 1e20f previously overflowed g*g -> +Inf -> g_clip=0 -> wiped entire block!)
+    {
+        std::vector<int8_t> sq_wq(64, 10);
+        std::vector<uint16_t> sq_ws(1, f32_to_f16(0.01f));
+        std::vector<uint8_t> sq_mp(32, pack_sym_int4_pair(0, 0));
+        std::vector<uint16_t> sq_ms(1, 0);
+        std::vector<float> sq_rr(1, 0.0f), sq_cr(64, 0.0f);
+        std::vector<float> sq_g(64, 1e-2f);
+        sq_g[0] = 1e20f;
+        GOptV1Hyper shp; shp.lr = 0.01f; shp.eps = 1e-4f;
+        gopt_v1_step_cpu(sq_wq, sq_ws, sq_mp, sq_ms, sq_rr, sq_cr, sq_g.data(), 1, 64, shp, 1);
+        CHECK(std::isfinite(f16_to_f32(sq_ms[0])) && f16_to_f32(sq_ms[0]) > 0.0f,
+              "G-Opt v1 1e20f spike overflowed and zeroed block momentum");
+        std::vector<float> sq_after;
+        dequantize_sym_int8_block64(sq_wq.data(), sq_ws.data(), 64, sq_after);
+        CHECK(sq_after[0] < 0.095f, "G-Opt v1 1e20f spike failed to clamp & update element 0");
+    }
+
+    // Deep-layer small-grad adaptive scaling (g=1e-3, eps=1e-4: eps^2 in denom_v keeps v_est accurate!)
+    {
+        std::vector<int8_t> dl_wq(64, 50);
+        std::vector<uint16_t> dl_ws(1, f32_to_f16(0.01f));
+        std::vector<uint8_t> dl_mp(32, pack_sym_int4_pair(0, 0));
+        std::vector<uint16_t> dl_ms(1, 0);
+        std::vector<float> dl_rr(1, 0.0f), dl_cr(64, 0.0f);
+        std::vector<float> dl_g(64, 1e-3f);
+        GOptV1Hyper dhp; dhp.lr = 0.01f; dhp.eps = 1e-4f; dhp.weight_decay = 0.0f;
+        gopt_v1_step_cpu(dl_wq, dl_ws, dl_mp, dl_ms, dl_rr, dl_cr, dl_g.data(), 1, 64, dhp, 1);
+        std::vector<float> dl_after;
+        dequantize_sym_int8_block64(dl_wq.data(), dl_ws.data(), 64, dl_after);
+        // With eps^2 + bc1/bc2: step ~ lr * 1e-3 / (1e-3 + 1e-4) ~ 0.0091 -> w moves from 0.500 to ~0.491
+        // (With old dimensional mismatch bug, denom was 1e-4 -> step was 0.005 instead of adaptive ~0.0091!)
+        CHECK(dl_after[0] < 0.494f, "G-Opt v1 deep-layer adaptive step crushed by eps mismatch");
+    }
+
+    std::printf("[PASS] Test 4: G-Opt v1 INT4 Momentum + Stochastic INT8 (mean_w 0.500 -> %.4f, spike/1e20/deep-layer safe)\n", mean_w);
 }
 
 static void test_grid_router_and_bias_balance() {
@@ -223,6 +262,14 @@ static void test_grid_router_and_bias_balance() {
 
     // Invalid max_k <= 0 returns 0
     CHECK(grid_route_token(rs.data(), cs.data(), state, 0, 0.5f, idx, w) == 0, "max_k=0 should return 0");
+
+    // Overflow check: 2 blocks with scores = 2e38f sum to +Inf -> must rescale and sum to 1.0f!
+    std::vector<float> rs_big(8, -2e38f), cs_big(8, -2e38f);
+    rs_big[0] = 2e38f; cs_big[0] = 0.0f; cs_big[1] = 0.0f; // blocks 0 and 1 have 2e38f; all others <= 0
+    int ko = grid_route_token(rs_big.data(), cs_big.data(), state, 4, 0.5f, idx, w);
+    float wsum = 0.0f;
+    for (int i = 0; i < ko; ++i) { CHECK(std::isfinite(w[i]), "grid overflow produced non-finite weight"); wsum += w[i]; }
+    CHECK(ko == 2 && std::fabs(wsum - 1.0f) < 1e-5f, "grid overflow weights did not sum to 1.0");
 
     // Bias balance + clamp
     int counts[64] = {0};

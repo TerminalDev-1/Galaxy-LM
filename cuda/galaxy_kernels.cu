@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Talmeez Ahmad
 
 #include "galaxy_kernels.cuh"
+#include <cmath>
 #include <math.h>
 #include <math_constants.h>
 
 namespace galaxy_cuda {
 
 static constexpr float kFp16MaxFinite = 65504.0f;
-static constexpr float kRelu2MaxScore = 1.0e18f; // (1e18)^2 = 1e36 < FLT_MAX
+static constexpr float kRelu2MaxScore = 1.0e15f; // (1e15)^2 = 1e30 (safe for up to ~3.4e8 tokens without FP32 overflow)
 static constexpr size_t kMaxDefaultSmemBytes = 48u * 1024u;
 
 // One block of 64 threads handles one symmetric INT8 block-64 chunk
@@ -29,7 +30,7 @@ __global__ void sym_int8_quant_block64_kernel(
     __syncthreads();
 
     // Parallel max reduction
-    for (int stride = 32; stride > 0; stride >>= 1) {
+    for (size_t stride = 32; stride > 0; stride >>= 1) {
         if (tid < stride) {
             if (s_abs[tid + stride] > s_abs[tid]) {
                 s_abs[tid] = s_abs[tid + stride];
@@ -47,6 +48,53 @@ __global__ void sym_int8_quant_block64_kernel(
     if (idx < n) {
         if (!isfinite(s_rt) || s_rt <= 0.0f || val == 0.0f) {
             q[idx] = 0; // Preserve exact zero and sanitize non-finite
+        } else {
+            float scaled = fmaxf(-127.0f, fminf(127.0f, val / s_rt));
+            int qi = __float2int_rn(scaled);
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            q[idx] = static_cast<int8_t>(qi);
+        }
+    }
+}
+
+__global__ void sym_int8_quant_block64_2d_kernel(
+    const float* __restrict__ src,
+    int8_t* __restrict__ q,
+    half* __restrict__ scales,
+    int rows, int cols) {
+
+    const size_t k_blocks = (static_cast<size_t>(cols) + 63) / 64;
+    const size_t b = static_cast<size_t>(blockIdx.x);
+    const int r = static_cast<int>(b / k_blocks);
+    if (r >= rows) return;
+    const size_t cb = b % k_blocks;
+    const size_t c = cb * 64 + static_cast<size_t>(threadIdx.x);
+    const bool valid = (c < static_cast<size_t>(cols));
+    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(cols) + c;
+
+    __shared__ float s_abs[64];
+    float raw = valid ? src[idx] : 0.0f;
+    float val = isfinite(raw) ? raw : 0.0f;
+    s_abs[threadIdx.x] = fabsf(val);
+    __syncthreads();
+
+    for (unsigned int stride = 32; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride && s_abs[threadIdx.x + stride] > s_abs[threadIdx.x]) {
+            s_abs[threadIdx.x] = s_abs[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    float max_abs = s_abs[0];
+    float scale_f = (max_abs > 0.0f) ? fminf(max_abs / 127.0f, kFp16MaxFinite) : 0.0f;
+    half h_scale = __float2half(scale_f);
+    float s_rt = __half2float(h_scale);
+    if (threadIdx.x == 0) scales[b] = h_scale;
+
+    if (valid) {
+        if (!isfinite(s_rt) || s_rt <= 0.0f || val == 0.0f) {
+            q[idx] = 0;
         } else {
             float scaled = fmaxf(-127.0f, fminf(127.0f, val / s_rt));
             int qi = __float2int_rn(scaled);
@@ -147,7 +195,7 @@ __global__ void grid_rowcol_route_kernel(
 
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_tokens) return;
-    if (rows <= 0 || cols <= 0 || rows * cols > 64 || max_k <= 0) {
+    if (rows <= 0 || cols <= 0 || static_cast<int64_t>(rows) * static_cast<int64_t>(cols) > 64 || max_k <= 0) {
         out_counts[t] = 0;
         return;
     }
@@ -170,6 +218,7 @@ __global__ void grid_rowcol_route_kernel(
     int k_cap = (max_k < n_blocks) ? max_k : n_blocks;
     int chosen = 0;
     float sum_w = 0.0f;
+    float max_w = 0.0f;
     int* idx_out = out_indices + static_cast<size_t>(t) * max_k;
     float* w_out = out_weights + static_cast<size_t>(t) * max_k;
 
@@ -188,14 +237,22 @@ __global__ void grid_rowcol_route_kernel(
         idx_out[chosen] = best_idx;
         float w = (best_val > 0.0f && isfinite(best_val)) ? best_val : 0.0f;
         w_out[chosen] = w;
+        if (w > max_w) max_w = w;
         sum_w += w;
         chosen++;
     }
     out_counts[t] = chosen;
 
     if (chosen > 0) {
-        if (sum_w > 0.0f) {
+        if (isfinite(sum_w) && sum_w > 0.0f) {
             for (int k = 0; k < chosen; ++k) w_out[k] /= sum_w;
+        } else if (isfinite(max_w) && max_w > 0.0f) {
+            float rescaled_sum = 0.0f;
+            for (int k = 0; k < chosen; ++k) {
+                w_out[k] /= max_w;
+                rescaled_sum += w_out[k];
+            }
+            for (int k = 0; k < chosen; ++k) w_out[k] /= rescaled_sum;
         } else {
             float eq = 1.0f / static_cast<float>(chosen);
             for (int k = 0; k < chosen; ++k) w_out[k] = eq;
@@ -256,7 +313,7 @@ __global__ void sym_int8_gemm_block64_kernel(
         }
         acc += static_cast<float>(dot) * (sx * sw);
     }
-    out_Y[static_cast<size_t>(m) * N + n] = acc;
+    out_Y[static_cast<size_t>(m) * N + n] = isfinite(acc) ? acc : 0.0f;
 }
 
 // Shared-memory tiled __dp4a INT8 block-64 GEMM:
@@ -308,7 +365,7 @@ __global__ void sym_int8_gemm_block64_tiled_kernel(
             int xv = 0;
             if (gm < M && gk < static_cast<size_t>(K)) {
                 const int8_t* xr = X_q + static_cast<size_t>(gm) * K + gk;
-                if (gk + 3 < static_cast<size_t>(K) && ((reinterpret_cast<uintptr_t>(xr) & 3u) == 0u)) {
+                if (gk + 3 < static_cast<size_t>(K) && ((reinterpret_cast<std::uintptr_t>(xr) & 3u) == 0u)) {
                     xv = *reinterpret_cast<const int*>(xr);
                 } else {
                     int8_t a0 = xr[0];
@@ -325,7 +382,7 @@ __global__ void sym_int8_gemm_block64_tiled_kernel(
             int wv = 0;
             if (gn < N && gk < static_cast<size_t>(K)) {
                 const int8_t* wr = W_q + static_cast<size_t>(gn) * K + gk;
-                if (gk + 3 < static_cast<size_t>(K) && ((reinterpret_cast<uintptr_t>(wr) & 3u) == 0u)) {
+                if (gk + 3 < static_cast<size_t>(K) && ((reinterpret_cast<std::uintptr_t>(wr) & 3u) == 0u)) {
                     wv = *reinterpret_cast<const int*>(wr);
                 } else {
                     int8_t b0 = wr[0];
@@ -375,10 +432,10 @@ __global__ void sym_int8_gemm_block64_tiled_kernel(
 
     int gm0 = m_base + row0, gm1 = m_base + row1;
     int gn0 = n_base + col0, gn1 = n_base + col1;
-    if (gm0 < M && gn0 < N) out_Y[static_cast<size_t>(gm0) * N + gn0] = acc00;
-    if (gm0 < M && gn1 < N) out_Y[static_cast<size_t>(gm0) * N + gn1] = acc01;
-    if (gm1 < M && gn0 < N) out_Y[static_cast<size_t>(gm1) * N + gn0] = acc10;
-    if (gm1 < M && gn1 < N) out_Y[static_cast<size_t>(gm1) * N + gn1] = acc11;
+    if (gm0 < M && gn0 < N) out_Y[static_cast<size_t>(gm0) * N + gn0] = isfinite(acc00) ? acc00 : 0.0f;
+    if (gm0 < M && gn1 < N) out_Y[static_cast<size_t>(gm0) * N + gn1] = isfinite(acc01) ? acc01 : 0.0f;
+    if (gm1 < M && gn0 < N) out_Y[static_cast<size_t>(gm1) * N + gn0] = isfinite(acc10) ? acc10 : 0.0f;
+    if (gm1 < M && gn1 < N) out_Y[static_cast<size_t>(gm1) * N + gn1] = isfinite(acc11) ? acc11 : 0.0f;
 }
 
 // Non-causal Global M x M cross-read using Normalized Squared ReLU Attention
@@ -515,7 +572,7 @@ __global__ void gopt_v1_col_rms_kernel(
     col_rms[c] = cv;
 }
 
-// Stage 2: one block of 64 threads updates one block-64 chunk (zero global gradient copy!)
+// Stage 2: one block of 64 threads updates one per-row block-64 chunk (matches GEMM scale layout!)
 __global__ void gopt_v1_update_block64_kernel(
     int8_t* __restrict__ w_q,
     half* __restrict__ w_scales,
@@ -527,31 +584,54 @@ __global__ void gopt_v1_update_block64_kernel(
     const float* __restrict__ d_total_mean_v,
     int rows, int cols,
     float lr, float beta1, float weight_decay,
-    float safe_clip, float safe_eps, uint32_t seed, uint32_t step) {
+    float safe_clip, float safe_eps, float eps_sq, float bc1, float bc2,
+    uint32_t seed, uint32_t step) {
 
-    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const size_t k_blocks = (static_cast<size_t>(cols) + 63) / 64;
+    const size_t row_packed = (static_cast<size_t>(cols) + 1) / 2;
     const size_t b = static_cast<size_t>(blockIdx.x);
+    const int r = static_cast<int>(b / k_blocks);
+    if (r >= rows) return;
+    const size_t cb = b % k_blocks;
+    const size_t c_start = cb * 64;
     const int k = threadIdx.x; // 0..63
-    const size_t start = b * 64;
-    const size_t idx = start + static_cast<size_t>(k);
-    const bool valid = (idx < n);
-    const int len = (start + 64 <= n) ? 64 : static_cast<int>(n - start);
+    const size_t c = c_start + static_cast<size_t>(k);
+    const size_t cols_sz = static_cast<size_t>(cols);
+    const bool valid = (c < cols_sz);
+    const int len = (cols_sz - c_start >= 64) ? 64 : static_cast<int>(cols_sz - c_start);
+    const size_t row_base = static_cast<size_t>(r) * cols_sz;
+    const size_t p_row_base = static_cast<size_t>(r) * row_packed;
+    const size_t idx = row_base + c;
 
     __shared__ float s_buf[64];
     __shared__ float s_m_new[64];
 
-    // 1. Per-block RMS spike clamp
+    // 1. Overflow-safe per-block RMS spike clamp (normalize by max_abs_g before squaring)
     float g_raw = valid ? grad[idx] : 0.0f;
     float g_fin = isfinite(g_raw) ? g_raw : 0.0f;
-    s_buf[k] = g_fin * g_fin;
+    s_buf[k] = fabsf(g_fin);
     __syncthreads();
     for (int stride = 32; stride > 0; stride >>= 1) {
-        if (k < stride) s_buf[k] += s_buf[k + stride];
+        if (k < stride && s_buf[k + stride] > s_buf[k]) s_buf[k] = s_buf[k + stride];
         __syncthreads();
     }
-    float block_rms = sqrtf(s_buf[0] / static_cast<float>(len) + 1e-12f);
-    __syncthreads(); // Prevent WAR race before s_buf is overwritten below!
-    float g_clip = (block_rms > safe_clip) ? (safe_clip / block_rms) : 1.0f;
+    float max_abs_g = s_buf[0];
+    __syncthreads();
+    float g_clip = 1.0f;
+    if (max_abs_g > 0.0f) {
+        float gn = g_fin / max_abs_g;
+        s_buf[k] = gn * gn;
+        __syncthreads();
+        for (int stride = 32; stride > 0; stride >>= 1) {
+            if (k < stride) s_buf[k] += s_buf[k + stride];
+            __syncthreads();
+        }
+        double rms_d = static_cast<double>(max_abs_g) * sqrt(static_cast<double>(s_buf[0]) / static_cast<double>(len));
+        if (rms_d > static_cast<double>(safe_clip)) {
+            g_clip = static_cast<float>(static_cast<double>(safe_clip) / rms_d);
+        }
+        __syncthreads(); // Prevent WAR race before s_buf is overwritten below!
+    }
 
     // 2. Read old scales, compute m_upd & w_upd
     float ws = __half2float(w_scales[b]);
@@ -564,13 +644,13 @@ __global__ void gopt_v1_update_block64_kernel(
     float m_upd = 0.0f;
     float w_upd = 0.0f;
     if (valid) {
-        int r = static_cast<int>(idx / cols);
-        int c = static_cast<int>(idx % cols);
-        uint8_t byte = m_int4_packed[idx / 2];
-        int8_t mq = (idx & 1u) ? static_cast<int8_t>(((byte >> 4) & 0x0Fu) - 8)
-                               : static_cast<int8_t>((byte & 0x0Fu) - 8);
+        const size_t p_idx = p_row_base + static_cast<size_t>(c) / 2;
+        uint8_t byte = m_int4_packed[p_idx];
+        int8_t mq = (c & 1) ? static_cast<int8_t>(((byte >> 4) & 0x0Fu) - 8)
+                            : static_cast<int8_t>((byte & 0x0Fu) - 8);
         float m_val = static_cast<float>(mq) * ms;
-        float g_val = g_fin * g_clip;
+        // Clamp to [-safe_clip, +safe_clip] so Stage 2 never exceeds Stage 1 elementwise bound
+        float g_val = fmaxf(-safe_clip, fminf(safe_clip, g_fin * g_clip));
 
         m_upd = beta1 * m_val + (1.0f - beta1) * g_val;
         if (!isfinite(m_upd)) m_upd = 0.0f;
@@ -579,14 +659,19 @@ __global__ void gopt_v1_update_block64_kernel(
         float cv = col_rms[c];
         if (!isfinite(rv) || rv < 0.0f) rv = 0.0f;
         if (!isfinite(cv) || cv < 0.0f) cv = 0.0f;
-        float denom_v = total_mean_v + safe_eps;
+        // eps^2 matches g^2 units + Adam-style bias correction
+        float denom_v = total_mean_v + eps_sq;
         float v_est = (denom_v > 0.0f) ? (rv * (cv / denom_v)) : 0.0f;
         if (!isfinite(v_est) || v_est < 0.0f) v_est = 0.0f;
-        float denom = sqrtf(v_est) + safe_eps;
+        float m_corr = m_upd / bc1;
+        float v_corr = v_est / bc2;
+        float denom = sqrtf(v_corr) + safe_eps;
 
-        float cautious = (g_val == 0.0f || m_upd * g_val > 0.0f) ? 1.0f : 0.25f;
+        // Cautious sign-agree gate without tiny-float product underflow
+        bool same_sign = (m_upd > 0.0f && g_val > 0.0f) || (m_upd < 0.0f && g_val < 0.0f);
+        float cautious = (g_val == 0.0f || same_sign) ? 1.0f : 0.25f;
         float w_val = static_cast<float>(w_q[idx]) * ws;
-        w_upd = w_val * (1.0f - lr * weight_decay) - lr * cautious * (m_upd / denom);
+        w_upd = w_val * (1.0f - lr * weight_decay) - lr * cautious * (m_corr / denom);
         if (!isfinite(w_upd)) w_upd = w_val;
     }
     s_m_new[k] = m_upd;
@@ -603,13 +688,13 @@ __global__ void gopt_v1_update_block64_kernel(
     float ms_rt = __half2float(ms_f16);
     if (k == 0) m_scales[b] = ms_f16;
 
-    // Even threads pack symmetric INT4 momentum pairs (no race!)
+    // Even k threads pack per-row symmetric INT4 momentum pairs (c_start is multiple of 64 -> zero cross-block race!)
     if ((k & 1) == 0 && valid) {
         int8_t lo = (ms_rt > 0.0f) ? d_clamp_i4(__float2int_rn(fmaxf(-7.0f, fminf(7.0f, s_m_new[k] / ms_rt)))) : 0;
         int8_t hi = (k + 1 < len && ms_rt > 0.0f)
                         ? d_clamp_i4(__float2int_rn(fmaxf(-7.0f, fminf(7.0f, s_m_new[k + 1] / ms_rt))))
                         : 0;
-        m_int4_packed[idx / 2] = d_pack_sym_int4_pair(lo, hi);
+        m_int4_packed[p_row_base + static_cast<size_t>(c) / 2] = d_pack_sym_int4_pair(lo, hi);
     }
 
     // 4. Reduce max_abs_w & stochastic-round directly onto symmetric INT8
@@ -645,72 +730,88 @@ __global__ void gopt_v1_update_block64_kernel(
     }
 }
 
-void launch_sym_int8_quant_block64(
+cudaError_t launch_sym_int8_quant_block64(
     const float* d_src, int8_t* d_q, half* d_scales, size_t n, cudaStream_t stream) {
-    if (!d_src || !d_q || !d_scales || n == 0) return;
+    if (!d_src || !d_q || !d_scales || n == 0) return cudaErrorInvalidValue;
     const size_t n_blocks_sz = (n - 1) / 64 + 1;
-    if (n_blocks_sz > 2147483647ULL) return;
+    if (n_blocks_sz > 2147483647ULL) return cudaErrorInvalidConfiguration;
     sym_int8_quant_block64_kernel<<<static_cast<int>(n_blocks_sz), 64, 0, stream>>>(d_src, d_q, d_scales, n);
+    return cudaGetLastError();
 }
 
-void launch_sym_int8_dequant_block64(
+cudaError_t launch_sym_int8_quant_block64_2d(
+    const float* d_src, int8_t* d_q, half* d_scales, int rows, int cols, cudaStream_t stream) {
+    if (!d_src || !d_q || !d_scales || rows <= 0 || cols <= 0) return cudaErrorInvalidValue;
+    const size_t k_blocks = (static_cast<size_t>(cols) + 63) / 64;
+    const size_t n_blocks_sz = static_cast<size_t>(rows) * k_blocks;
+    if (n_blocks_sz > 2147483647ULL) return cudaErrorInvalidConfiguration;
+    sym_int8_quant_block64_2d_kernel<<<static_cast<int>(n_blocks_sz), 64, 0, stream>>>(d_src, d_q, d_scales, rows, cols);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_sym_int8_dequant_block64(
     const int8_t* d_q, const half* d_scales, float* d_out, size_t n, cudaStream_t stream) {
-    if (!d_q || !d_scales || !d_out || n == 0) return;
+    if (!d_q || !d_scales || !d_out || n == 0) return cudaErrorInvalidValue;
     const size_t threads = 256;
     const size_t blocks_sz = (n - 1) / threads + 1;
-    if (blocks_sz > 2147483647ULL) return;
+    if (blocks_sz > 2147483647ULL) return cudaErrorInvalidConfiguration;
     sym_int8_dequant_block64_kernel<<<static_cast<int>(blocks_sz), static_cast<int>(threads), 0, stream>>>(d_q, d_scales, d_out, n);
+    return cudaGetLastError();
 }
 
-void launch_relu2_attn_local_causal(
+cudaError_t launch_relu2_attn_local_causal(
     const float* d_Q, const float* d_K, const float* d_V,
     float* d_out_Y, int M, int d_head, float eps, cudaStream_t stream) {
-    if (!d_Q || !d_K || !d_V || !d_out_Y || M <= 0 || d_head <= 0) return;
+    if (!d_Q || !d_K || !d_V || !d_out_Y || M <= 0 || d_head <= 0) return cudaErrorInvalidValue;
     const size_t smem_bytes = static_cast<size_t>(M) * sizeof(float);
     // Account for static __shared__ float s_red[256] (1024 B) in 48 KiB limit!
-    if (smem_bytes + 256u * sizeof(float) > kMaxDefaultSmemBytes) return;
+    if (smem_bytes + 256u * sizeof(float) > kMaxDefaultSmemBytes) return cudaErrorInvalidConfiguration;
     const int threads = 128; // Power-of-two <= 256
     relu2_attn_local_causal_kernel<<<M, threads, smem_bytes, stream>>>(d_Q, d_K, d_V, d_out_Y, M, d_head, eps);
+    return cudaGetLastError();
 }
 
-void launch_sym_int8_gemm_block64(
+cudaError_t launch_sym_int8_gemm_block64(
     const int8_t* d_X_q, const half* d_X_s,
     const int8_t* d_W_q, const half* d_W_s,
     float* d_out_Y, int M, int N, int K, cudaStream_t stream) {
-    if (!d_X_q || !d_X_s || !d_W_q || !d_W_s || !d_out_Y || M <= 0 || N <= 0 || K <= 0) return;
+    if (!d_X_q || !d_X_s || !d_W_q || !d_W_s || !d_out_Y || M <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
     dim3 block(16, 16);
     size_t gx = (static_cast<size_t>(N) + block.x - 1) / block.x;
     size_t gy = (static_cast<size_t>(M) + block.y - 1) / block.y;
-    if (gx > 2147483647ULL || gy > 65535ULL) return;
+    if (gx > 2147483647ULL || gy > 65535ULL) return cudaErrorInvalidConfiguration;
     dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy));
     sym_int8_gemm_block64_kernel<<<grid, block, 0, stream>>>(d_X_q, d_X_s, d_W_q, d_W_s, d_out_Y, M, N, K);
+    return cudaGetLastError();
 }
 
-void launch_sym_int8_gemm_block64_tiled(
+cudaError_t launch_sym_int8_gemm_block64_tiled(
     const int8_t* d_X_q, const half* d_X_s,
     const int8_t* d_W_q, const half* d_W_s,
     float* d_out_Y, int M, int N, int K, cudaStream_t stream) {
-    if (!d_X_q || !d_X_s || !d_W_q || !d_W_s || !d_out_Y || M <= 0 || N <= 0 || K <= 0) return;
+    if (!d_X_q || !d_X_s || !d_W_q || !d_W_s || !d_out_Y || M <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
     dim3 block(16, 16);
     size_t gx = (static_cast<size_t>(N) + 31) / 32;
     size_t gy = (static_cast<size_t>(M) + 31) / 32;
-    if (gx > 2147483647ULL || gy > 65535ULL) return;
+    if (gx > 2147483647ULL || gy > 65535ULL) return cudaErrorInvalidConfiguration;
     dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy));
     sym_int8_gemm_block64_tiled_kernel<<<grid, block, 0, stream>>>(d_X_q, d_X_s, d_W_q, d_W_s, d_out_Y, M, N, K);
+    return cudaGetLastError();
 }
 
-void launch_relu2_attn_global(
+cudaError_t launch_relu2_attn_global(
     const float* d_Q, const float* d_K, const float* d_V,
     float* d_out_Y, int q_len, int k_len, int d_head, float eps, cudaStream_t stream) {
-    if (!d_Q || !d_K || !d_V || !d_out_Y || q_len <= 0 || k_len <= 0 || d_head <= 0) return;
+    if (!d_Q || !d_K || !d_V || !d_out_Y || q_len <= 0 || k_len <= 0 || d_head <= 0) return cudaErrorInvalidValue;
     const size_t smem_bytes = static_cast<size_t>(k_len) * sizeof(float);
     // Account for static __shared__ float s_red[256] (1024 B) in 48 KiB limit!
-    if (smem_bytes + 256u * sizeof(float) > kMaxDefaultSmemBytes) return;
+    if (smem_bytes + 256u * sizeof(float) > kMaxDefaultSmemBytes) return cudaErrorInvalidConfiguration;
     const int threads = 128; // Power-of-two <= 256
     relu2_attn_global_kernel<<<q_len, threads, smem_bytes, stream>>>(d_Q, d_K, d_V, d_out_Y, q_len, k_len, d_head, eps);
+    return cudaGetLastError();
 }
 
-void launch_gopt_v1_step(
+cudaError_t launch_gopt_v1_step(
     int8_t* d_w_q, half* d_w_scales,
     uint8_t* d_m_int4_packed, half* d_m_scales,
     float* d_row_rms, float* d_col_rms,
@@ -723,45 +824,64 @@ void launch_gopt_v1_step(
     if (!d_w_q || !d_w_scales || !d_m_int4_packed || !d_m_scales ||
         !d_row_rms || !d_col_rms || !d_grad || !d_scratch_total_mean_v ||
         rows <= 0 || cols <= 0) {
-        return;
+        return cudaErrorInvalidValue;
     }
-    const float safe_lr    = (isfinite(lr) && lr >= 0.0f) ? lr : 0.0f;
-    const float safe_wd    = (isfinite(weight_decay) && weight_decay >= 0.0f) ? weight_decay : 0.0f;
-    const float safe_beta1 = (isfinite(beta1) && beta1 >= 0.0f && beta1 <= 1.0f) ? beta1 : 0.9f;
-    const float safe_beta2 = (isfinite(beta2) && beta2 >= 0.0f && beta2 <= 1.0f) ? beta2 : 0.95f;
-    const float safe_clip  = (isfinite(grad_rms_clip) && grad_rms_clip > 0.0f) ? grad_rms_clip : 1.0f;
-    const float safe_eps   = (isfinite(eps) && eps > 0.0f) ? eps : 1e-8f;
-
-    if (cudaMemsetAsync(d_scratch_total_mean_v, 0, sizeof(float), stream) != cudaSuccess) return;
+    // Validate ALL grid dimensions BEFORE mutating any optimizer state!
     const size_t threads = 128;
     const size_t r_grid = (static_cast<size_t>(rows) + threads - 1) / threads;
     const size_t c_grid = (static_cast<size_t>(cols) + threads - 1) / threads;
-    if (r_grid > 2147483647ULL || c_grid > 2147483647ULL) return;
+    const size_t k_blocks = (static_cast<size_t>(cols) + 63) / 64;
+    const size_t n_blocks = static_cast<size_t>(rows) * k_blocks;
+    if (r_grid > 2147483647ULL || c_grid > 2147483647ULL || n_blocks > 2147483647ULL) {
+        return cudaErrorInvalidConfiguration;
+    }
+
+    const float safe_lr    = (std::isfinite(lr) && lr >= 0.0f) ? lr : 0.0f;
+    const float safe_wd    = (std::isfinite(weight_decay) && weight_decay >= 0.0f) ? weight_decay : 0.0f;
+    const float safe_beta1 = (std::isfinite(beta1) && beta1 >= 0.0f && beta1 <= 1.0f) ? beta1 : 0.9f;
+    const float safe_beta2 = (std::isfinite(beta2) && beta2 >= 0.0f && beta2 <= 1.0f) ? beta2 : 0.95f;
+    const float safe_clip  = (std::isfinite(grad_rms_clip) && grad_rms_clip > 0.0f) ? grad_rms_clip : 1.0f;
+    const float safe_eps   = (std::isfinite(eps) && eps > 0.0f) ? eps : 1e-8f;
+    const float eps_sq     = fmaxf(safe_eps * safe_eps, 1e-30f);
+    const uint32_t eff_step = (step == 0u) ? 1u : step;
+    const float bc1 = (safe_beta1 < 1.0f) ? fmaxf(1.0f - powf(safe_beta1, static_cast<float>(eff_step)), 1e-6f) : 1.0f;
+    const float bc2 = (safe_beta2 < 1.0f) ? fmaxf(1.0f - powf(safe_beta2, static_cast<float>(eff_step)), 1e-6f) : 1.0f;
+
+    cudaError_t err = cudaMemsetAsync(d_scratch_total_mean_v, 0, sizeof(float), stream);
+    if (err != cudaSuccess) return err;
     gopt_v1_row_rms_kernel<<<static_cast<int>(r_grid), static_cast<int>(threads), 0, stream>>>(
         d_grad, d_row_rms, d_scratch_total_mean_v, rows, cols, safe_beta2, safe_clip);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
     gopt_v1_col_rms_kernel<<<static_cast<int>(c_grid), static_cast<int>(threads), 0, stream>>>(
         d_grad, d_col_rms, rows, cols, safe_beta2, safe_clip);
-
-    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
-    const size_t n_blocks = (n - 1) / 64 + 1;
-    if (n_blocks > 2147483647ULL) return;
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
     gopt_v1_update_block64_kernel<<<static_cast<int>(n_blocks), 64, 0, stream>>>(
         d_w_q, d_w_scales, d_m_int4_packed, d_m_scales, d_row_rms, d_col_rms,
         d_grad, d_scratch_total_mean_v, rows, cols,
-        safe_lr, safe_beta1, safe_wd, safe_clip, safe_eps, seed, step);
+        safe_lr, safe_beta1, safe_wd, safe_clip, safe_eps, eps_sq, bc1, bc2, seed, step);
+    return cudaGetLastError();
 }
 
-void launch_grid_rowcol_route(
+cudaError_t launch_grid_rowcol_route(
     const float* d_row_scores, const float* d_col_scores, const float* d_bias,
     int* d_out_indices, float* d_out_weights, int* d_out_counts,
     int n_tokens, int rows, int cols, int max_k, float threshold, cudaStream_t stream) {
-    if (!d_row_scores || !d_col_scores || !d_bias || !d_out_indices || !d_out_weights || !d_out_counts) return;
-    if (n_tokens <= 0 || rows <= 0 || cols <= 0 || rows * cols > 64 || max_k <= 0) return;
-    const int threads = 128;
-    const int blocks = (n_tokens + threads - 1) / threads;
-    grid_rowcol_route_kernel<<<blocks, threads, 0, stream>>>(
+    if (!d_row_scores || !d_col_scores || !d_bias || !d_out_indices || !d_out_weights || !d_out_counts) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_tokens <= 0 || rows <= 0 || cols <= 0 ||
+        static_cast<int64_t>(rows) * static_cast<int64_t>(cols) > 64 || max_k <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t threads = 128;
+    const size_t blocks = (static_cast<size_t>(n_tokens) + threads - 1) / threads;
+    if (blocks > 2147483647ULL) return cudaErrorInvalidConfiguration;
+    grid_rowcol_route_kernel<<<static_cast<int>(blocks), static_cast<int>(threads), 0, stream>>>(
         d_row_scores, d_col_scores, d_bias, d_out_indices, d_out_weights, d_out_counts,
         n_tokens, rows, cols, max_k, threshold);
+    return cudaGetLastError();
 }
 
 } // namespace galaxy_cuda

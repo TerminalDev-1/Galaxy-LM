@@ -122,7 +122,7 @@ int main() {
         float max_diff = 0.0f;
         bool all_finite = true;
         for (int i = 0; i < M * d_head; ++i) {
-            if (!std::isfinite(gpu_Y[i])) { all_finite = false; break; }
+            if (!std::isfinite(gpu_Y[i]) || !std::isfinite(cpu_Y[i])) { all_finite = false; break; }
             max_diff = std::max(max_diff, std::fabs(gpu_Y[i] - cpu_Y[i]));
         }
         bool ok = all_finite && max_diff < 1e-4f;
@@ -277,11 +277,13 @@ int main() {
     if (!run_gemm_case(128, 256, 512, false, true)) return 1;
     if (!run_gemm_case(17, 23, 67, true, false)) return 1;
 
-    // 5. Fused G-Opt v1 GPU vs CPU STRICT exact parity (10 steps + huge spike + NaN + odd-n tail!)
+    // 5. Fused G-Opt v1 GPU vs CPU STRICT exact parity (per-row block-64 layout, 10 steps + huge spike + NaN + odd-n tail!)
     auto run_gopt_case = [](int rows, int cols, int steps, bool inject_spike, const char* label) -> bool {
         const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
-        const size_t n_blocks = (n + 63) / 64;
-        const size_t n_packed = (n + 1) / 2;
+        const size_t k_blocks = (static_cast<size_t>(cols) + 63) / 64;
+        const size_t n_blocks = static_cast<size_t>(rows) * k_blocks;
+        const size_t row_packed = (static_cast<size_t>(cols) + 1) / 2;
+        const size_t n_packed = static_cast<size_t>(rows) * row_packed;
         std::mt19937 rng(777 + rows * 31 + cols);
         std::normal_distribution<float> dist(0.0f, 0.5f);
         std::vector<float> init_w(n), h_grad(n);
@@ -293,7 +295,7 @@ int main() {
         }
 
         std::vector<int8_t> c_wq; std::vector<uint16_t> c_ws;
-        galaxy::quantize_sym_int8_block64(init_w.data(), n, c_wq, c_ws);
+        galaxy::quantize_sym_int8_block64_2d(init_w.data(), rows, cols, c_wq, c_ws);
         std::vector<uint8_t> c_mp(n_packed, galaxy::pack_sym_int4_pair(0, 0));
         std::vector<uint16_t> c_ms(n_blocks, 0);
         std::vector<float> c_rr(rows, 0.0f), c_cr(cols, 0.0f);
@@ -318,32 +320,38 @@ int main() {
             ok = false;
         }
         if (ok) {
-            cudaMemcpy(d_wq, g_wq.data(), n * sizeof(int8_t), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_ws, g_ws.data(), n_blocks * sizeof(half), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_mp, g_mp.data(), n_packed * sizeof(uint8_t), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_ms, g_ms.data(), n_blocks * sizeof(half), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_rr, g_rr.data(), static_cast<size_t>(rows) * sizeof(float), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_cr, g_cr.data(), static_cast<size_t>(cols) * sizeof(float), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_grad, h_grad.data(), n * sizeof(float), cudaMemcpyHostToDevice);
-
+            if (cudaMemcpy(d_wq, g_wq.data(), n * sizeof(int8_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_ws, g_ws.data(), n_blocks * sizeof(half), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_mp, g_mp.data(), n_packed * sizeof(uint8_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_ms, g_ms.data(), n_blocks * sizeof(half), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_rr, g_rr.data(), static_cast<size_t>(rows) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_cr, g_cr.data(), static_cast<size_t>(cols) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_grad, h_grad.data(), n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                ok = false;
+            }
+        }
+        if (ok) {
             galaxy::GOptV1Hyper hp;
             hp.lr = 0.01f;
             for (int s = 1; s <= steps; ++s) {
                 galaxy::gopt_v1_step_cpu(c_wq, c_ws, c_mp, c_ms, c_rr, c_cr, h_grad.data(), rows, cols, hp, static_cast<uint32_t>(s));
-                galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_grad, d_scratch,
-                                                 rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
-                                                 hp.grad_rms_clip, hp.eps, hp.seed, static_cast<uint32_t>(s));
-                if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
+                if (galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_grad, d_scratch,
+                                                     rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
+                                                     hp.grad_rms_clip, hp.eps, hp.seed, static_cast<uint32_t>(s)) != cudaSuccess) {
+                    ok = false; break;
+                }
             }
             if (ok && cudaDeviceSynchronize() != cudaSuccess) ok = false;
         }
         if (ok) {
-            cudaMemcpy(g_wq.data(), d_wq, n * sizeof(int8_t), cudaMemcpyDeviceToHost);
-            cudaMemcpy(g_ws.data(), d_ws, n_blocks * sizeof(half), cudaMemcpyDeviceToHost);
-            cudaMemcpy(g_mp.data(), d_mp, n_packed * sizeof(uint8_t), cudaMemcpyDeviceToHost);
-            cudaMemcpy(g_ms.data(), d_ms, n_blocks * sizeof(half), cudaMemcpyDeviceToHost);
-            cudaMemcpy(g_rr.data(), d_rr, static_cast<size_t>(rows) * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(g_cr.data(), d_cr, static_cast<size_t>(cols) * sizeof(float), cudaMemcpyDeviceToHost);
+            if (cudaMemcpy(g_wq.data(), d_wq, n * sizeof(int8_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(g_ws.data(), d_ws, n_blocks * sizeof(half), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(g_mp.data(), d_mp, n_packed * sizeof(uint8_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(g_ms.data(), d_ms, n_blocks * sizeof(half), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(g_rr.data(), d_rr, static_cast<size_t>(rows) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(g_cr.data(), d_cr, static_cast<size_t>(cols) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                ok = false;
+            }
         }
         cudaFree(d_wq); cudaFree(d_ws); cudaFree(d_mp); cudaFree(d_ms);
         cudaFree(d_rr); cudaFree(d_cr); cudaFree(d_grad); cudaFree(d_scratch);
@@ -389,22 +397,28 @@ int main() {
                    cudaMalloc(&d_rr, rows * 4) == cudaSuccess && cudaMalloc(&d_cr, cols * 4) == cudaSuccess &&
                    cudaMalloc(&d_grad, n * 4) == cudaSuccess && cudaMalloc(&d_scratch, 4) == cudaSuccess);
         if (ok) {
-            cudaMemcpy(d_wq, g_wq.data(), n, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_ws, g_ws.data(), n_blocks * 2, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_mp, g_mp.data(), n / 2, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_ms, g_ms.data(), n_blocks * 2, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_rr, g_rr.data(), rows * 4, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_cr, g_cr.data(), cols * 4, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_grad, tiny_grad.data(), n * 4, cudaMemcpyHostToDevice);
-            galaxy::GOptV1Hyper hp;
-            galaxy::gopt_v1_step_cpu(c_wq, c_ws, c_mp, c_ms, c_rr, c_cr, tiny_grad.data(), rows, cols, hp, 1);
-            galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_grad, d_scratch,
-                                             rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
-                                             hp.grad_rms_clip, hp.eps, hp.seed, 1);
-            if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) ok = false;
+            if (cudaMemcpy(d_wq, g_wq.data(), n, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_ws, g_ws.data(), n_blocks * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_mp, g_mp.data(), n / 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_ms, g_ms.data(), n_blocks * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_rr, g_rr.data(), rows * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_cr, g_cr.data(), cols * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_grad, tiny_grad.data(), n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                ok = false;
+            }
             if (ok) {
-                cudaMemcpy(g_rr.data(), d_rr, rows * 4, cudaMemcpyDeviceToHost);
-                cudaMemcpy(g_cr.data(), d_cr, cols * 4, cudaMemcpyDeviceToHost);
+                galaxy::GOptV1Hyper hp;
+                galaxy::gopt_v1_step_cpu(c_wq, c_ws, c_mp, c_ms, c_rr, c_cr, tiny_grad.data(), rows, cols, hp, 1);
+                if (galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_grad, d_scratch,
+                                                     rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
+                                                     hp.grad_rms_clip, hp.eps, hp.seed, 1) != cudaSuccess ||
+                    cudaDeviceSynchronize() != cudaSuccess) {
+                    ok = false;
+                }
+            }
+            if (ok && (cudaMemcpy(g_rr.data(), d_rr, rows * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                       cudaMemcpy(g_cr.data(), d_cr, cols * 4, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+                ok = false;
             }
         }
         cudaFree(d_wq); cudaFree(d_ws); cudaFree(d_mp); cudaFree(d_ms);
@@ -602,6 +616,170 @@ int main() {
     if (!run_tiled_gemm_case(33, 31, 65, false, true, false, "33x31x65")) return 1;
     if (!run_tiled_gemm_case(17, 23, 67, false, true, true, "17x23x67 bad-scales")) return 1;
 
-    std::printf("=== ALL 7 ITERATION-5 GPU QA TESTS PASSED ===\n");
+    // 8. Regression Suite: Iter-15 Bug-Hardening Checks
+    // 8a. G-Opt v1 deep-layer small-grad adaptive scaling (g=1e-3, eps=1e-4) + 1e20f extreme spike parity
+    {
+        const int rows = 1, cols = 64;
+        const size_t n = 64, nb = 1, np = 32;
+        std::vector<int8_t> c_wq(n, 50), g_wq(n, 50);
+        std::vector<uint16_t> c_ws(nb, galaxy::f32_to_f16(0.01f)), g_ws = c_ws;
+        std::vector<uint8_t> c_mp(np, galaxy::pack_sym_int4_pair(0, 0)), g_mp = c_mp;
+        std::vector<uint16_t> c_ms(nb, 0), g_ms = c_ms;
+        std::vector<float> c_rr(rows, 0.0f), c_cr(cols, 0.0f), g_rr = c_rr, g_cr = c_cr;
+        std::vector<float> h_grad(n, 1e-3f);
+        galaxy::GOptV1Hyper hp; hp.lr = 0.01f; hp.eps = 1e-4f; hp.weight_decay = 0.0f;
+
+        int8_t* d_wq = nullptr; half *d_ws = nullptr, *d_ms = nullptr;
+        uint8_t* d_mp = nullptr; float *d_rr = nullptr, *d_cr = nullptr, *d_g = nullptr, *d_sc = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_wq, n)); CUDA_CHECK(cudaMalloc(&d_ws, nb * 2));
+        CUDA_CHECK(cudaMalloc(&d_mp, np)); CUDA_CHECK(cudaMalloc(&d_ms, nb * 2));
+        CUDA_CHECK(cudaMalloc(&d_rr, rows * 4)); CUDA_CHECK(cudaMalloc(&d_cr, cols * 4));
+        CUDA_CHECK(cudaMalloc(&d_g, n * 4)); CUDA_CHECK(cudaMalloc(&d_sc, 4));
+        CUDA_CHECK(cudaMemcpy(d_wq, g_wq.data(), n, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ws, g_ws.data(), nb * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mp, g_mp.data(), np, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ms, g_ms.data(), nb * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rr, g_rr.data(), rows * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cr, g_cr.data(), cols * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_g, h_grad.data(), n * 4, cudaMemcpyHostToDevice));
+
+        galaxy::gopt_v1_step_cpu(c_wq, c_ws, c_mp, c_ms, c_rr, c_cr, h_grad.data(), rows, cols, hp, 1);
+        CUDA_CHECK(galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_g, d_sc,
+                                                    rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
+                                                    hp.grad_rms_clip, hp.eps, hp.seed, 1));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(g_wq.data(), d_wq, n, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_ws.data(), d_ws, nb * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> g_after;
+        galaxy::dequantize_sym_int8_block64(g_wq.data(), g_ws.data(), n, g_after);
+        bool ok_deep = (g_wq == c_wq && g_ws == c_ws && g_after[0] < 0.494f);
+
+        // Now inject 1e20f spike at index 0
+        std::vector<float> spike_g(n, 1e-2f); spike_g[0] = 1e20f;
+        CUDA_CHECK(cudaMemcpy(d_g, spike_g.data(), n * 4, cudaMemcpyHostToDevice));
+        galaxy::gopt_v1_step_cpu(c_wq, c_ws, c_mp, c_ms, c_rr, c_cr, spike_g.data(), rows, cols, hp, 2);
+        CUDA_CHECK(galaxy_cuda::launch_gopt_v1_step(d_wq, d_ws, d_mp, d_ms, d_rr, d_cr, d_g, d_sc,
+                                                    rows, cols, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
+                                                    hp.grad_rms_clip, hp.eps, hp.seed, 2));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(g_wq.data(), d_wq, n, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_ws.data(), d_ws, nb * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_ms.data(), d_ms, nb * 2, cudaMemcpyDeviceToHost));
+        cudaFree(d_wq); cudaFree(d_ws); cudaFree(d_mp); cudaFree(d_ms);
+        cudaFree(d_rr); cudaFree(d_cr); cudaFree(d_g); cudaFree(d_sc);
+        bool ok_spike = (g_wq == c_wq && g_ws == c_ws && g_ms == c_ms && galaxy::f16_to_f32(g_ms[0]) > 0.0f);
+        bool ok = ok_deep && ok_spike;
+        std::printf("[%s] GPU Test 8a: G-Opt v1 deep-layer (w0=%.4f) + 1e20f spike (ms=%.2e, exact CPU parity)\n",
+                    ok ? "PASS" : "FAIL", g_after[0], galaxy::f16_to_f32(g_ms[0]));
+        if (!ok) return 1;
+    }
+
+    // 8b. Odd-shape (M=5, N=7, K=19) quant_2d + launch_gopt_v1_step -> launch_sym_int8_gemm_block64_tiled end-to-end!
+    {
+        const int M = 5, N = 7, K = 19;
+        const size_t k_blocks = (K + 63) / 64;
+        const size_t wn = static_cast<size_t>(N) * K, wnb = static_cast<size_t>(N) * k_blocks, wnp = static_cast<size_t>(N) * ((K + 1) / 2);
+        const size_t xn = static_cast<size_t>(M) * K, xnb = static_cast<size_t>(M) * k_blocks;
+        std::mt19937 rng(12345);
+        std::normal_distribution<float> dist(0.0f, 0.5f);
+        std::vector<float> h_X(xn), h_W(wn), h_grad(wn);
+        for (auto& v : h_X) v = dist(rng);
+        for (auto& v : h_W) v = dist(rng);
+        for (auto& v : h_grad) v = dist(rng);
+
+        float *d_X = nullptr, *d_W = nullptr, *d_g = nullptr, *d_Y = nullptr, *d_rr = nullptr, *d_cr = nullptr, *d_sc = nullptr;
+        int8_t *d_Xq = nullptr, *d_Wq = nullptr;
+        half *d_Xs = nullptr, *d_Ws = nullptr, *d_ms = nullptr;
+        uint8_t *d_mp = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_X, xn * 4)); CUDA_CHECK(cudaMalloc(&d_W, wn * 4)); CUDA_CHECK(cudaMalloc(&d_g, wn * 4));
+        CUDA_CHECK(cudaMalloc(&d_Xq, xn)); CUDA_CHECK(cudaMalloc(&d_Xs, xnb * 2));
+        CUDA_CHECK(cudaMalloc(&d_Wq, wn)); CUDA_CHECK(cudaMalloc(&d_Ws, wnb * 2));
+        CUDA_CHECK(cudaMalloc(&d_mp, wnp)); CUDA_CHECK(cudaMalloc(&d_ms, wnb * 2));
+        CUDA_CHECK(cudaMalloc(&d_rr, N * 4)); CUDA_CHECK(cudaMalloc(&d_cr, K * 4));
+        CUDA_CHECK(cudaMalloc(&d_sc, 4)); CUDA_CHECK(cudaMalloc(&d_Y, static_cast<size_t>(M) * N * 4));
+        CUDA_CHECK(cudaMemcpy(d_X, h_X.data(), xn * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_W, h_W.data(), wn * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_g, h_grad.data(), wn * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_mp, 0x88, wnp)); CUDA_CHECK(cudaMemset(d_ms, 0, wnb * 2));
+        CUDA_CHECK(cudaMemset(d_rr, 0, N * 4)); CUDA_CHECK(cudaMemset(d_cr, 0, K * 4));
+
+        CUDA_CHECK(galaxy_cuda::launch_sym_int8_quant_block64_2d(d_X, d_Xq, d_Xs, M, K));
+        CUDA_CHECK(galaxy_cuda::launch_sym_int8_quant_block64_2d(d_W, d_Wq, d_Ws, N, K));
+        galaxy::GOptV1Hyper hp; hp.lr = 0.02f;
+        CUDA_CHECK(galaxy_cuda::launch_gopt_v1_step(d_Wq, d_Ws, d_mp, d_ms, d_rr, d_cr, d_g, d_sc,
+                                                    N, K, hp.lr, hp.beta1, hp.beta2, hp.weight_decay,
+                                                    hp.grad_rms_clip, hp.eps, hp.seed, 1));
+        CUDA_CHECK(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_Xq, d_Xs, d_Wq, d_Ws, d_Y, M, N, K));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> gpu_Y(static_cast<size_t>(M) * N), cpu_Y(static_cast<size_t>(M) * N);
+        CUDA_CHECK(cudaMemcpy(gpu_Y.data(), d_Y, gpu_Y.size() * 4, cudaMemcpyDeviceToHost));
+        cudaFree(d_X); cudaFree(d_W); cudaFree(d_g); cudaFree(d_Xq); cudaFree(d_Xs);
+        cudaFree(d_Wq); cudaFree(d_Ws); cudaFree(d_mp); cudaFree(d_ms);
+        cudaFree(d_rr); cudaFree(d_cr); cudaFree(d_sc); cudaFree(d_Y);
+
+        std::vector<int8_t> c_Xq, c_Wq; std::vector<uint16_t> c_Xs, c_Ws;
+        galaxy::quantize_sym_int8_block64_2d(h_X.data(), M, K, c_Xq, c_Xs);
+        galaxy::quantize_sym_int8_block64_2d(h_W.data(), N, K, c_Wq, c_Ws);
+        std::vector<uint8_t> c_mp(wnp, galaxy::pack_sym_int4_pair(0, 0));
+        std::vector<uint16_t> c_ms(wnb, 0);
+        std::vector<float> c_rr(N, 0.0f), c_cr(K, 0.0f);
+        galaxy::gopt_v1_step_cpu(c_Wq, c_Ws, c_mp, c_ms, c_rr, c_cr, h_grad.data(), N, K, hp, 1);
+        galaxy::sym_int8_gemm_block64_cpu(c_Xq.data(), c_Xs.data(), c_Wq.data(), c_Ws.data(), cpu_Y.data(), M, N, K);
+
+        float max_diff = 0.0f; bool ok = true;
+        for (size_t i = 0; i < gpu_Y.size(); ++i) {
+            if (!std::isfinite(gpu_Y[i]) || !std::isfinite(cpu_Y[i])) { ok = false; break; }
+            max_diff = std::max(max_diff, std::fabs(gpu_Y[i] - cpu_Y[i]));
+        }
+        ok = ok && max_diff < 1e-4f;
+        std::printf("[%s] GPU Test 8b: Odd-shape 7x19 quant_2d -> G-Opt v1 -> Tiled GEMM (max_diff=%.2e)\n",
+                    ok ? "PASS" : "FAIL", max_diff);
+        if (!ok) return 1;
+    }
+
+    // 8c. ReLU^2 large-M=512 huge-score overflow + Grid Router sum_w overflow
+    {
+        const int M = 512, d_head = 64;
+        std::vector<float> h_Q(M * d_head, 1e12f), h_K(M * d_head, 1e12f), h_V(M * d_head, 1.0f), g_Y(M * d_head, 0.0f);
+        float *d_Q = nullptr, *d_K = nullptr, *d_V = nullptr, *d_Y = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_Q, h_Q.size() * 4)); CUDA_CHECK(cudaMalloc(&d_K, h_K.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_V, h_V.size() * 4)); CUDA_CHECK(cudaMalloc(&d_Y, g_Y.size() * 4));
+        CUDA_CHECK(cudaMemcpy(d_Q, h_Q.data(), h_Q.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_K, h_K.data(), h_K.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_V, h_V.data(), h_V.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(galaxy_cuda::launch_relu2_attn_local_causal(d_Q, d_K, d_V, d_Y, M, d_head, 1e-6f));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(g_Y.data(), d_Y, g_Y.size() * 4, cudaMemcpyDeviceToHost));
+        cudaFree(d_Q); cudaFree(d_K); cudaFree(d_V); cudaFree(d_Y);
+        bool ok_attn = true;
+        for (int d = 0; d < d_head; ++d) {
+            if (!std::isfinite(g_Y[511 * d_head + d]) || g_Y[511 * d_head + d] < 0.99f) ok_attn = false;
+        }
+
+        std::vector<float> h_rs(8, -2e38f), h_cs(8, -2e38f), h_b(64, 0.0f);
+        h_rs[0] = 2e38f; h_cs[0] = 0.0f; h_cs[1] = 0.0f;
+        float *d_rs = nullptr, *d_cs = nullptr, *d_b = nullptr, *d_w = nullptr;
+        int *d_idx = nullptr, *d_cnt = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_rs, 8 * 4)); CUDA_CHECK(cudaMalloc(&d_cs, 8 * 4)); CUDA_CHECK(cudaMalloc(&d_b, 64 * 4));
+        CUDA_CHECK(cudaMalloc(&d_idx, 4 * sizeof(int))); CUDA_CHECK(cudaMalloc(&d_w, 4 * 4)); CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(d_rs, h_rs.data(), 8 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cs, h_cs.data(), 8 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), 64 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(galaxy_cuda::launch_grid_rowcol_route(d_rs, d_cs, d_b, d_idx, d_w, d_cnt, 1, 8, 8, 4, 0.5f));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        float gw[4] = {0}; int gc = 0;
+        CUDA_CHECK(cudaMemcpy(gw, d_w, 16, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&gc, d_cnt, 4, cudaMemcpyDeviceToHost));
+        cudaFree(d_rs); cudaFree(d_cs); cudaFree(d_b); cudaFree(d_idx); cudaFree(d_w); cudaFree(d_cnt);
+        float wsum = 0.0f; for (int i = 0; i < gc; ++i) wsum += gw[i];
+        bool ok_grid = (gc == 2 && std::isfinite(wsum) && std::fabs(wsum - 1.0f) < 1e-5f);
+        bool ok = ok_attn && ok_grid;
+        std::printf("[%s] GPU Test 8c: Overflow guards (ReLU2 M=512 y=%.4f, grid_sum=%.4f, cnt=%d)\n",
+                    ok ? "PASS" : "FAIL", g_Y[511 * d_head], wsum, gc);
+        if (!ok) return 1;
+    }
+
+    std::printf("=== ALL 8 GPU QA & REGRESSION TESTS PASSED ===\n");
     return 0;
 }
