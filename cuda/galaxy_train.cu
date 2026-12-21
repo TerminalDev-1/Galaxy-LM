@@ -1,18 +1,18 @@
-// Galaxy-LM Full-Backprop Unified Trainer (Iteration 16)
+// Galaxy-LM Full-Backprop Unified Trainer (Iteration 17)
 // Trains 100% of active parameters across ALL layers and ALL K_loop=3 all-layer passes:
 //   - Symmetric INT8 block-64 weights + Tiled __dp4a GEMM (11.44 TOP/s)
 //   - 32x32 Shared-Memory Tiled Backward GEMMs (2x2 register micro-tile, padded smem)
 //   - M=256 Local causal + Global salience whiteboard ReLU(s)^2 multi-head attention (exact fwd + bwd)
-//   - Every-other-layer (l % 2 == 1) 8x8 Sparse Grid FFN (64 blocks, max_k=4, Sym INT8 + G-Opt v1,
-//     exact L1-normalization router Jacobian + router input grad + zero-mean bias balancing)
+//   - Every-layer (all L layers) 8x8 Sparse Grid FFN (64 blocks, max_k=4, Sym INT8 + G-Opt v1,
+//     exact L1-normalization router Jacobian + router input grad + symmetric zero-mean bias balancing)
 //   - Checkpointed activation boundary storage across all L * K_loop effective layers
 //   - Multi-batch gradient accumulation (--grad-accum N, default 4) for smooth scaling
 //   - 128-token chunked LM-head cross-entropy + exact RMSNorm backward Jacobian
 //   - Differentiable adaptive early-exit halt_gate (w_halt) auxiliary BCE loss
 //   - Fused G-Opt v1 (per-row block-64, eps^2 + bias correction) updating EVERY Wq, Wk, Wv, Wo,
 //     EVERY sparse grid block matrix, + Whead; AdamW for small FP32 tensors (emb, loop_emb, halt, routers)
-//   - Presets: small, 50m, 100m, 300m, 750m (756.7M unique / 2.27B eff. inside 8 GB VRAM)
-//   - Versioned .glm v5 (every-other-layer INT8 sparse grid) or v3 (--no-sparse-grid) w/ IEEE CRC32
+//   - Presets: small, 50m, 100m, 300m, 750m (841.23M unique / 2.52B eff. inside 8 GB VRAM)
+//   - Versioned .glm v6 (every-layer INT8 sparse grid) or v3 (--no-sparse-grid) w/ IEEE CRC32
 // Copyright (c) 2026 Talmeez Ahmad
 
 #include "galaxy_kernels.cuh"
@@ -57,7 +57,7 @@ static uint32_t crc32_bytes(const uint8_t* data, size_t len) {
 #pragma pack(push, 1)
 struct GlmUnifiedHeader {
     char     magic[4];     // "GLXM"
-    uint32_t version;      // 3 (no sparse grid) or 5 (every-other-layer INT8 8x8 sparse grid + router + bias)
+    uint32_t version;      // 3 (no sparse grid) or 6 (every-layer INT8 8x8 sparse grid + router + bias)
     uint32_t M;
     uint32_t q_block;
     uint32_t d_model;
@@ -706,7 +706,7 @@ __global__ void fb_halt_aux_fwd_bwd_kernel(
     }
 }
 
-// --- 8x8 Sparse Grid Weights (every other layer, Sym INT8 block-64 + G-Opt v1, exact router Jacobian) ---
+// --- 8x8 Sparse Grid Weights (every layer, Sym INT8 block-64 + G-Opt v1, exact router Jacobian) ---
 
 __global__ void fb_adamw_kernel(
     float* __restrict__ W, float* __restrict__ m, float* __restrict__ v,
@@ -1071,7 +1071,7 @@ int main(int argc, char** argv) {
     const int B_grid = D / G;
     if (D % G != 0) { std::printf("[FAIL] D must be divisible by 8 for 8x8 sparse grid\n"); return 1; }
     if (D % 64 != 0) { std::printf("[FAIL] D must be divisible by 64 for block-64 INT8 scales\n"); return 1; }
-    const int n_grid_layers = use_sparse_grid ? (n_layers / 2) : 0; // every other layer (l % 2 == 1)
+    const int n_grid_layers = use_sparse_grid ? n_layers : 0; // every layer (0 .. n_layers-1)
     const size_t grid_rows = static_cast<size_t>(n_grid_blocks) * B_grid;
     const size_t b_k_blocks = (static_cast<size_t>(B_grid) + 63) / 64;
     const size_t n_grid_w = grid_rows * B_grid; // == D * D per grid layer
@@ -1095,7 +1095,7 @@ int main(int argc, char** argv) {
     const float inv_ln2 = 1.44269504089f;
     const float grid_res_scale = 0.1f;
 
-    std::printf("=== Galaxy-LM FULL-BACKPROP Trainer (Iter 16: Every-Other-Layer INT8 8x8 Grid + Local/Global M=256) ===\n");
+    std::printf("=== Galaxy-LM FULL-BACKPROP Trainer (Iter 17: Every-Layer INT8 8x8 Grid + Local/Global M=256) ===\n");
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     std::printf("GPU: %s (%.0f MiB VRAM, SM %d.%d)\n",
@@ -1141,7 +1141,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(d_loop_emb, h_loop.data(), h_loop.size() * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_w_halt, h_halt.data(), D * 4, cudaMemcpyHostToDevice));
 
-    // Every-other-layer (l % 2 == 1) 8x8 Sparse Grid (Sym INT8 + G-Opt v1 blocks, FP32 AdamW routers, zero-mean bias)
+    // Every-layer (all L layers) 8x8 Sparse Grid (Sym INT8 + G-Opt v1 blocks, FP32 AdamW routers, zero-mean bias)
     std::vector<QLinearGOpt> grid_w(n_grid_layers);
     std::vector<float*> d_g_grid_w(n_grid_layers, nullptr);
     std::vector<float*> d_grid_row_w(n_grid_layers, nullptr), d_d_grid_row_w(n_grid_layers, nullptr);
@@ -1285,7 +1285,7 @@ int main(int argc, char** argv) {
         if (e != cudaSuccess && first_cuda_err == cudaSuccess) first_cuda_err = e;
     };
 
-    // Dedicated cold-start-safe Pass 0 whiteboard writer (ping-pongs d_h_saved/d_tmp & applies grid on l%2==1)
+    // Dedicated cold-start-safe Pass 0 whiteboard writer (ping-pongs d_h_saved/d_tmp & applies grid on every layer)
     auto update_whiteboard_pass0 = [&](const uint8_t* tp, int write_off) {
         if (!use_global_attn) return;
         float* h_cur = d_h_saved;
@@ -1304,9 +1304,9 @@ int main(int argc, char** argv) {
             fb_salience_write_wb_kernel<<<M, 128>>>(d_k, d_v, d_gk_wb[l], d_gv_wb[l], d_gscore_wb[l], M, D, write_off);
             ck_err(galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md));
             ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D));
-            bool has_grid = (n_grid_layers > 0 && (l & 1) == 1);
+            bool has_grid = (n_grid_layers > 0);
             if (has_grid) {
-                int gi = l / 2;
+                int gi = l;
                 fb_rmsnorm_res_kernel<<<M, 128>>>(h_cur, d_proj, d_grid_out, nullptr, M, D, 1e-5f);
                 fb_grid_router_fwd_kernel<<<M, 2 * G>>>(d_grid_out, d_grid_row_w[gi], d_grid_col_w[gi], d_grid_row_s, d_grid_col_s, M, D, G);
                 ck_err(galaxy_cuda::launch_grid_rowcol_route(
@@ -1347,9 +1347,9 @@ int main(int argc, char** argv) {
                     M, n_heads, d_head, 1e-6f, use_global_attn);
                 ck_err(galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md));
                 ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D));
-                bool has_grid = (n_grid_layers > 0 && (l & 1) == 1);
+                bool has_grid = (n_grid_layers > 0);
                 if (has_grid) {
-                    int gi = l / 2;
+                    int gi = l;
                     // d_grid_out is always distinct from h_cur and h_nxt (zero __restrict__ aliasing UB!)
                     fb_rmsnorm_res_kernel<<<M, 128>>>(h_cur, d_proj, d_grid_out, nullptr, M, D, 1e-5f);
                     fb_grid_router_fwd_kernel<<<M, 2 * G>>>(d_grid_out, d_grid_row_w[gi], d_grid_col_w[gi], d_grid_row_s, d_grid_col_s, M, D, G);
@@ -1432,11 +1432,11 @@ int main(int argc, char** argv) {
             fb_accum_scalar_kernel<<<1, 1>>>(d_step_loss, d_loss, mb_inv_ga);
 
             // 2. EXACT CHECKPOINTED BPTT ACROSS ALL n_slots = n_layers * K_loop EFFECTIVE LAYERS
-            //    (including every-other-layer INT8 8x8 Sparse Grid FFN & exact router Jacobian!)
+            //    (including every-layer INT8 8x8 Sparse Grid FFN & exact router Jacobian!)
             for (int slot = n_slots - 1; slot >= 0; --slot) {
                 int loop = slot / n_layers;
                 int l    = slot % n_layers;
-                bool has_grid = (n_grid_layers > 0 && (l & 1) == 1);
+                bool has_grid = (n_grid_layers > 0);
                 float* h_in  = d_h_saved + static_cast<size_t>(slot) * md;
                 float* h_out = d_h_saved + static_cast<size_t>(slot + 1) * md;
                 float* ir    = d_inv_rms_saved + static_cast<size_t>(slot) * M;
@@ -1470,7 +1470,7 @@ int main(int argc, char** argv) {
                     M, n_heads, d_head, 1e-6f, use_global_attn);
 
                 if (has_grid) {
-                    int gi = l / 2;
+                    int gi = l;
                     // Recompute h_mid = rmsnorm(h_in + attn@Wo) into d_grid_out + d_ir_mid
                     ck_err(galaxy_cuda::launch_sym_int8_quant_block64(d_attn, d_xq, d_xs, md));
                     ck_err(galaxy_cuda::launch_sym_int8_gemm_block64_tiled(d_xq, d_xs, Wo[l].w_q, Wo[l].w_s, d_proj, M, D, D));
@@ -1649,7 +1649,7 @@ int main(int argc, char** argv) {
     float val_bpc = (val_sum / val_chunks) * inv_ln2;
     double tps = (total_ms > 0.0f) ? (static_cast<double>(steps) * grad_accum * M * 1000.0 / total_ms) : 0.0;
 
-    // Save .glm v5 (every-other-layer INT8 sparse grid) or v3 (without) checkpoint with CRC32
+    // Save .glm v6 (every-layer INT8 sparse grid) or v3 (without) checkpoint with CRC32
     const size_t est_payload = (static_cast<size_t>(V) * D + static_cast<size_t>(K_loop) * D + D) * 4 +
                                (static_cast<size_t>(n_layers) * 4 * (n_w_attn + static_cast<size_t>(D) * k_blocks_d * 2)) +
                                (n_w_head + static_cast<size_t>(V) * k_blocks_d * 2) +
@@ -1689,7 +1689,7 @@ int main(int argc, char** argv) {
 
     GlmUnifiedHeader hdr{};
     std::memcpy(hdr.magic, "GLXM", 4);
-    hdr.version = use_sparse_grid ? 5 : 3;
+    hdr.version = use_sparse_grid ? 6 : 3;
     hdr.M = M; hdr.q_block = 64; hdr.d_model = D;
     hdr.n_heads = n_heads; hdr.d_head = d_head; hdr.n_layers = n_layers;
     hdr.K_loop = K_loop; hdr.vocab = V; hdr.payload_bytes = payload.size(); hdr.payload_crc32 = crc;
