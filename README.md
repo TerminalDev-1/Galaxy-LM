@@ -14,6 +14,19 @@ Copyright (c) 2026 **Talmeez Ahmad** — Licensed under **[`Apache 2.0 + No Clau
 
 ---
 
+## Officially Part of the Open Intelligence Archive
+
+**`Galaxy-LM` is officially part of the Open Intelligence Archive** — merged into [`empero-org/intelligence-archive`](https://github.com/empero-org/intelligence-archive) via [PR #84](https://github.com/empero-org/intelligence-archive/pull/84) (`ddd1ce4`).
+
+- **Our folder in the archive:** [`empero-org/intelligence-archive/tree/main/galaxy-lm`](https://github.com/empero-org/intelligence-archive/tree/main/galaxy-lm)
+- **Archive repository:** [`empero-org/intelligence-archive`](https://github.com/empero-org/intelligence-archive)
+
+Why `Galaxy-LM` is in the Open Intelligence Archive:
+
+> "In light of Anthropic's recent decisions, I feel betrayed by what they did to my hobby and it's doing a disservice to people that we can't help advanced AI as much as the Frontier Labs can. That's why I'm standing firmly against Anthropic and their control over AI." — **Talmeez Ahmad**
+
+---
+
 ## Core Architecture (Plain English)
 
 1. **`M × M` Local + Global Squared Attention (`ReLU(s)²`, `M = 256`):**
