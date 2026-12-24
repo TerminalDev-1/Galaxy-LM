@@ -7,7 +7,7 @@ A clean-slate **C/C++ + native CUDA** language-model engine built to pack maximu
 >
 > `Galaxy-LM` is permanently shut down and archived on GitHub as read-only history. No further commits, maintenance, or updates are planned.
 >
-> > "I have shut down Galaxy LLM because I contributed my open research to an open library of the Open Intelligence Archive, and while I'm grateful for that, I would not like to maintain this project and I would like to focus on frontier AI research. I'm grateful for the Open Intelligence Archive to take Galaxy LLM in." — **Talmeez Ahmad**
+> > "I'm shutting down Galaxy-LM to focus on frontier AI research rather than ongoing maintenance. I'm grateful to the Open Intelligence Archive for taking Galaxy-LM in and preserving my open research." — **Talmeez Ahmad**
 >
 > Its preserved open research lives on in the Open Intelligence Archive: [`empero-org/intelligence-archive/tree/main/galaxy-lm`](https://github.com/empero-org/intelligence-archive/tree/main/galaxy-lm).
 
