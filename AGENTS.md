@@ -1,7 +1,7 @@
 # Galaxy-LM — Living Project Guide (`AGENTS.md`)
 
 > Copyright (c) 2026 **Talmeez Ahmad**.
-> Status: **Active Research & Scaling Phase** (Iterations 1–17b complete; upstream `main` at `274f4a0`, merged into `empero-org/intelligence-archive` via PR #84 / `ddd1ce4`).
+> Status: **ARCHIVED & SHUT DOWN (2026-12-24)** — Repository is read-only history. Open research is preserved in [`empero-org/intelligence-archive/tree/main/galaxy-lm`](https://github.com/empero-org/intelligence-archive/tree/main/galaxy-lm) (merged via PR #84 / `ddd1ce4`) while Talmeez focuses on frontier AI research. (Prior state: Iterations 1–17b complete; upstream `main` at `274f4a0`.)
 
 ## 1. Mission & Non-Negotiable Rules
 

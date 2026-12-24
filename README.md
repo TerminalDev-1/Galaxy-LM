@@ -2,13 +2,14 @@
 
 A clean-slate **C/C++ + native CUDA** language-model engine built to pack maximum parameters, reasoning depth, and real training throughput (`tok/s`) strictly inside an **8 GB RTX 4060 Ti** (`≤ 7.0 GiB` usable, **100% GPU-resident, zero CPU/PCIe offloading**).
 
-> **Goodbye, old chapters — this is where my AI research lives from now on.**
+> [!CAUTION]
+> **ARCHIVED & SHUT DOWN — Effective December 24, 2026**
 >
-> Both prior projects are permanently shut down and archived on GitHub as read-only history:
-> - **Cosmic** (archived): [`TerminalDev-1/Cosmic`](https://github.com/TerminalDev-1/Cosmic)
-> - **Universe-LM** (archived): [`TerminalDev-1/universe-LM`](https://github.com/TerminalDev-1/universe-LM)
+> `Galaxy-LM` is permanently shut down and archived on GitHub as read-only history. No further commits, maintenance, or updates are planned.
 >
-> Thanks to everything learned from those experiments (and from ditching bloated stacks). Going forward, **all of my AI architecture and systems work is focused right here in `Galaxy-LM`.**
+> > "I have shut down Galaxy LLM because I contributed my open research to an open library of the Open Intelligence Archive, and while I'm grateful for that, I would not like to maintain this project and I would like to focus on frontier AI research. I'm grateful for the Open Intelligence Archive to take Galaxy LLM in." — **Talmeez Ahmad**
+>
+> Its preserved open research lives on in the Open Intelligence Archive: [`empero-org/intelligence-archive/tree/main/galaxy-lm`](https://github.com/empero-org/intelligence-archive/tree/main/galaxy-lm).
 
 Copyright (c) 2026 **Talmeez Ahmad** — Licensed under **[`Apache 2.0 + No Claude (ApacheNC-1.0)`](LICENSE)** with explicit UK (**CDPA 1988**) & EU (**DSM Directive Art. 4(3)**) text-and-data-mining rights reservation (**Anthropic / Claude is strictly prohibited from accessing, crawling, training on, evaluating on, or distilling from this repo**).
 
